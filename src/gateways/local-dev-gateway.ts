@@ -2,11 +2,15 @@ import { randomUUID } from "node:crypto";
 import type { AdminRouteHandler } from "agent-framework-acp/kernel";
 import type {
   ChannelGatewayPort,
+  ChatMemberItem,
   ChatMeta,
   ChatType,
   ContextMessageItem,
   ContextPage,
   ContextQuery,
+  DirectorySearchItem,
+  ForwardMessagesRequest,
+  ForwardMessagesResult,
   GatewayEvent,
   InboundMessageEvent,
   OutboundMessage,
@@ -188,6 +192,64 @@ export class LocalDevGateway implements ChannelGatewayPort {
       isExternal: false,
       isSelfChat: chatId === "self",
     };
+  }
+
+  async listChatMembers(chatId: string, query?: string, limit = 50): Promise<ChatMemberItem[]> {
+    const byId = new Map<string, ChatMemberItem>();
+    for (const m of this.messages) {
+      if (m.chatId === chatId && m.senderId && m.senderId !== "agent") {
+        byId.set(m.senderId, { userId: m.senderId, name: m.senderName ?? m.senderId });
+      }
+    }
+    let out = [...byId.values()];
+    if (query) {
+      const q = query.toLowerCase();
+      out = out.filter((m) => m.name.toLowerCase().includes(q) || m.userId.toLowerCase().includes(q));
+    }
+    return out.slice(0, limit);
+  }
+
+  async searchDirectory(query: string, limit = 10): Promise<DirectorySearchItem[]> {
+    const q = query.toLowerCase();
+    const seen = new Map<string, DirectorySearchItem>();
+    for (const m of this.messages) {
+      if (m.senderId && m.senderId !== "agent") {
+        const name = m.senderName ?? m.senderId;
+        if (name.toLowerCase().includes(q) || m.senderId.toLowerCase().includes(q)) {
+          seen.set(`user:${m.senderId}`, { kind: "user", id: m.senderId, name });
+        }
+      }
+      if (m.chatId.toLowerCase().includes(q)) {
+        seen.set(`group:${m.chatId}`, { kind: "group", id: m.chatId, name: m.chatId });
+      }
+    }
+    return [...seen.values()].slice(0, limit);
+  }
+
+  async forwardMessages(req: ForwardMessagesRequest): Promise<ForwardMessagesResult> {
+    const targetChatId = req.targetChatId ?? (req.targetUserId ? `dm:${req.targetUserId}` : undefined);
+    if (!targetChatId) {
+      return { delivered: false, notDelivered: true, errorCode: "target_required" };
+    }
+    const found = req.messageIds
+      .map((id) => this.messages.find((m) => m.msgId === id))
+      .filter((m): m is DevMessageRecord => Boolean(m));
+    const summary = found.length
+      ? found.map((m) => `${m.senderName ?? m.senderId}: ${m.text}`).join("\n")
+      : `[Forwarded ${req.messageIds.join(", ")}]`;
+    const msgId = `dev_fwd_${randomUUID().slice(0, 8)}`;
+    this.pushRecord({
+      msgId,
+      chatId: targetChatId,
+      anchor: "main",
+      senderId: "agent",
+      senderName: "Personal Agent",
+      direction: "outbound",
+      text: req.merge ? `[Merge Forward]\n${summary}` : `[Forward]\n${summary}`,
+      timestampMs: Date.now(),
+      reactions: [],
+    });
+    return { delivered: true, targetChatId, msgIds: [msgId] };
   }
 
   listMessages(chatId?: string, limit = 100): DevMessageRecord[] {

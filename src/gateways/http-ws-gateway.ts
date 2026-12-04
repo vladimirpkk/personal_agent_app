@@ -1,9 +1,13 @@
 import WebSocket from "ws";
 import type {
   ChannelGatewayPort,
+  ChatMemberItem,
   ChatMeta,
   ContextPage,
   ContextQuery,
+  DirectorySearchItem,
+  ForwardMessagesRequest,
+  ForwardMessagesResult,
   GatewayEvent,
   OutboundMessage,
   OutboundSendResult,
@@ -72,6 +76,14 @@ export class HttpWsGatewayClient implements ChannelGatewayPort {
     return resp as OutboundSendResult;
   }
 
+  async forwardMessages(
+    req: ForwardMessagesRequest,
+    signal?: AbortSignal
+  ): Promise<ForwardMessagesResult> {
+    const resp = await this.fetchJson("/v1/messages/forward", "POST", req, signal);
+    return resp as ForwardMessagesResult;
+  }
+
   async addReaction(msgId: string, emoji: string): Promise<void> {
     await this.fetchJson("/v1/reactions/add", "POST", { msgId, emoji });
   }
@@ -85,7 +97,7 @@ export class HttpWsGatewayClient implements ChannelGatewayPort {
       `/v1/messages/link?chatId=${encodeURIComponent(chatId)}&msgId=${encodeURIComponent(msgId)}`,
       "GET"
     )) as { url?: string };
-    return resp.url;
+    return resp.url || undefined;
   }
 
   async queryContext(query: ContextQuery, signal?: AbortSignal): Promise<ContextPage> {
@@ -96,6 +108,31 @@ export class HttpWsGatewayClient implements ChannelGatewayPort {
   async getChatMeta(chatId: string): Promise<ChatMeta> {
     const resp = await this.fetchJson(`/v1/chats/${encodeURIComponent(chatId)}`, "GET");
     return resp as ChatMeta;
+  }
+
+  async listChatMembers(
+    chatId: string,
+    query?: string,
+    limit?: number
+  ): Promise<ChatMemberItem[]> {
+    const qs = new URLSearchParams();
+    if (query) qs.set("query", query);
+    if (limit !== undefined) qs.set("limit", String(limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const resp = (await this.fetchJson(
+      `/v1/chats/${encodeURIComponent(chatId)}/members${suffix}`,
+      "GET"
+    )) as { members?: ChatMemberItem[] };
+    return Array.isArray(resp.members) ? resp.members : [];
+  }
+
+  async searchDirectory(query: string, limit?: number): Promise<DirectorySearchItem[]> {
+    const qs = new URLSearchParams({ query });
+    if (limit !== undefined) qs.set("limit", String(limit));
+    const resp = (await this.fetchJson(`/v1/directory/search?${qs.toString()}`, "GET")) as {
+      results?: DirectorySearchItem[];
+    };
+    return Array.isArray(resp.results) ? resp.results : [];
   }
 
   private connectWs(): void {

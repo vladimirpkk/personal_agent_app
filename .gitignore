@@ -9,3 +9,9 @@ data/
 .env.*
 config/policy.yaml
 config/workers.yaml
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+*.credentials.json
