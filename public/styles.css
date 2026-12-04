@@ -75,34 +75,76 @@ body {
 .nav {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
   flex: 1;
 }
 
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-group + .nav-group {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
 .nav-item {
+  position: relative;
   background: transparent;
-  border: 1px solid transparent;
+  border: none;
   color: var(--muted);
   text-align: left;
-  padding: 9px 12px;
-  border-radius: 8px;
+  padding: 8px 10px 8px 12px;
+  border-radius: 7px;
   cursor: pointer;
   font-size: 13px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.nav-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.nav-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  opacity: 0.72;
 }
 
 .nav-item:hover {
-  background: var(--panel-alt);
+  background: rgba(255, 255, 255, 0.05);
   color: var(--text);
 }
 
+.nav-item:hover .nav-icon,
+.nav-item.active .nav-icon {
+  opacity: 1;
+}
+
 .nav-item.active {
-  background: rgba(79, 124, 255, 0.16);
-  border-color: rgba(79, 124, 255, 0.45);
+  background: rgba(79, 124, 255, 0.14);
   color: #fff;
   font-weight: 600;
+}
+
+.nav-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--primary);
 }
 
 .badge {
@@ -674,9 +716,10 @@ details.tool-card pre {
 }
 
 .nav-section-label {
-  font-size: 10.5px;
-  text-transform: uppercase;
+  font-size: 11px;
+  font-weight: 600;
   letter-spacing: 0.06em;
-  color: var(--muted);
-  padding: 10px 10px 2px;
+  color: #69738f;
+  padding: 0 10px 6px;
+  user-select: none;
 }

@@ -45,19 +45,38 @@
         </div>
 
         <nav class="nav">
-          <div class="nav-section-label">审计与回放</div>
-          <button class="nav-item active" data-tab="overview">审计大盘</button>
-          <button class="nav-item" data-tab="inbound">入站决策审计</button>
-          <button class="nav-item" data-tab="sessions">对话回放 &amp; 会话</button>
-          <button class="nav-item" data-tab="actions">敏感操作台账</button>
+          <div class="nav-group">
+            <div class="nav-section-label">审计与回放</div>
+            <button class="nav-item active" data-tab="overview">
+              <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>审计大盘</span>
+            </button>
+            <button class="nav-item" data-tab="inbound">
+              <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 8h7.5m0 0-2.5-2.5M10 8l-2.5 2.5"/><path d="M13.5 3v10"/></svg>入站决策审计</span>
+            </button>
+            <button class="nav-item" data-tab="sessions">
+              <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 3.5h11v7.5h-6l-3 2.5V11h-2z"/></svg>对话回放 &amp; 会话</span>
+            </button>
+            <button class="nav-item" data-tab="actions">
+              <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2 13.5 4.5v3.8c0 3-2.3 5.2-5.5 6.2-3.2-1-5.5-3.2-5.5-6.2V4.5z"/></svg>敏感操作台账</span>
+            </button>
+          </div>
 
-          <div class="nav-section-label">资产与控制</div>
-          <button class="nav-item" data-tab="capabilities">Skills &amp; MCP 资产</button>
-          <button class="nav-item" data-tab="approvals">
-            审批与求助 <span id="badge-approvals" class="badge hidden">0</span>
-          </button>
-          <button class="nav-item" data-tab="policy">规则演练 &amp; 热更新</button>
-          <button id="nav-sandbox" class="nav-item hidden" data-tab="sandbox">消息联调沙盒</button>
+          <div class="nav-group">
+            <div class="nav-section-label">资产与控制</div>
+            <button class="nav-item" data-tab="capabilities">
+              <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2.2 13.5 5.2 8 8.2 2.5 5.2z"/><path d="M2.5 8.2 8 11.2 13.5 8.2"/><path d="M2.5 11.2 8 14.2 13.5 11.2"/></svg>Skills &amp; MCP 资产</span>
+            </button>
+            <button class="nav-item" data-tab="approvals">
+              <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><path d="m5.7 8.1 1.6 1.6 3.2-3.4"/></svg>审批与求助</span>
+              <span id="badge-approvals" class="badge hidden">0</span>
+            </button>
+            <button class="nav-item" data-tab="policy">
+              <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 4.5h10M3 8h10M3 11.5h10"/><circle cx="6" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="7.5" cy="11.5" r="1.4" fill="currentColor"/></svg>规则演练 &amp; 热更新</span>
+            </button>
+            <button id="nav-sandbox" class="nav-item hidden" data-tab="sandbox">
+              <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5.5 5.5 2.5 8l3 2.5M10.5 5.5l3 2.5-3 2.5M9 3.5l-2 9"/></svg>消息联调沙盒</span>
+            </button>
+          </div>
         </nav>
 
         <div class="sidebar-footer">
