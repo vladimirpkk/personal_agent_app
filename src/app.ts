@@ -24,6 +24,7 @@ import {
   type ChannelGatewayPort,
   type PolicyConfig,
 } from "agent-framework-acp/presets/chat-proxy";
+import { CapabilitiesInventory } from "./console/capabilities.js";
 import { ConsoleWebServer } from "./console/static-routes.js";
 import { HttpWsGatewayClient, type HttpWsGatewayClientOptions } from "./gateways/http-ws-gateway.js";
 import { LocalDevGateway } from "./gateways/local-dev-gateway.js";
@@ -76,9 +77,11 @@ export class PersonalAgentApp {
   readonly gateway: ChannelGatewayPort;
   readonly localDevGateway?: LocalDevGateway;
   readonly orchestrator: ChatProxyOrchestrator;
+  readonly capabilities: CapabilitiesInventory;
   readonly adminServer: AdminHttpServer;
   readonly consoleServer?: ConsoleWebServer;
 
+  private readonly resolvedWorkers: AcpWorkerConfig[];
   private started = false;
 
   constructor(private readonly opts: PersonalAgentAppOptions) {
@@ -95,7 +98,8 @@ export class PersonalAgentApp {
       observability: this.observability,
     });
 
-    const acp = this.resolveAcpBackend(opts);
+    this.resolvedWorkers = this.loadWorkersConfig(opts);
+    const acp = this.resolveAcpBackend(opts, this.resolvedWorkers);
     this.runtime = new SessionRuntime({
       acp,
       store: this.store,
@@ -134,8 +138,15 @@ export class PersonalAgentApp {
       fallbackReplyText: "抱歉，本次处理出现异常，请稍后再试或查看后台 Trace。",
     });
 
+    this.capabilities = new CapabilitiesInventory({
+      getWorkersConfig: () => this.resolvedWorkers,
+      getRuntimeWorkerStatuses: () => this.runtime.getSnapshot().workers,
+      audit: this.runtime.audit,
+    });
+
     const extraRoutes: AdminRouteHandler[] = [
       ...createChatProxyAdminRoutes(this.orchestrator),
+      ...this.capabilities.createAdminRoutes(),
       ...this.ownerBot.createAdminRoutes(),
       ...(this.localDevGateway ? this.localDevGateway.createAdminRoutes() : []),
       async (ctx) => {
@@ -206,12 +217,19 @@ export class PersonalAgentApp {
     this.store.close();
   }
 
-  private resolveAcpBackend(opts: PersonalAgentAppOptions): AcpBackend {
-    if (opts.acpBackend) return opts.acpBackend;
-    let workers: AcpWorkerConfig[] = opts.workers ?? [];
-    if (workers.length === 0 && opts.workersFile && fs.existsSync(opts.workersFile)) {
-      workers = loadWorkersFile(opts.workersFile);
+  private loadWorkersConfig(opts: PersonalAgentAppOptions): AcpWorkerConfig[] {
+    if (opts.workers && opts.workers.length > 0) return opts.workers;
+    if (opts.workersFile && fs.existsSync(opts.workersFile)) {
+      return loadWorkersFile(opts.workersFile);
     }
+    return [];
+  }
+
+  private resolveAcpBackend(
+    opts: PersonalAgentAppOptions,
+    workers: AcpWorkerConfig[]
+  ): AcpBackend {
+    if (opts.acpBackend) return opts.acpBackend;
     return new AcpClientManager({
       workers,
       observability: this.observability,
