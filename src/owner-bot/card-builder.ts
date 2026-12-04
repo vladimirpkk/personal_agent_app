@@ -181,6 +181,33 @@ export function buildOwnerBotCard(notification: OwnerNotification): FeishuCardPa
     });
   }
 
+  if (notification.kind === "alert" && notification.actions?.length) {
+    elements.push({
+      tag: "column_set",
+      flex_mode: "none",
+      columns: notification.actions.map((act) => ({
+        tag: "column",
+        width: "auto",
+        elements: [
+          {
+            tag: "button",
+            text: { tag: "plain_text", content: act.label },
+            type: act.style === "primary" ? "primary" : act.style === "danger" ? "danger" : "default",
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  kind: act.id,
+                  traceId: notification.traceId,
+                },
+              },
+            ],
+          },
+        ],
+      })),
+    });
+  }
+
   elements.push({
     tag: "markdown",
     content: `<font color='grey'>Trace: ${notification.traceId}</font>`,

@@ -614,7 +614,7 @@
       api("/api/escalations"),
       api("/api/permissions/pending"),
       api(`/api/chat/drafts${status ? `?status=${encodeURIComponent(status)}` : ""}`),
-      api("/api/owner-bot/notifications?limit=30"),
+      api("/api/owner/notifications?limit=30"),
     ]);
 
     $("escalations-list").innerHTML = (escs.pending || []).length
@@ -720,7 +720,7 @@
       ? notifs.notifications
           .map(
             (n) =>
-              `<div class="item-box"><div class="row between"><strong>${esc(n.title)}</strong><span class="pill">${esc(n.kind)}</span></div><div class="small muted mt">${esc(n.body)}</div></div>`
+              `<div class="item-box"><div class="row between"><strong>${esc(n.notification?.title || n.title || "")}</strong><span class="pill">${esc(n.notification?.kind || n.kind || "")}</span></div><div class="small muted mt">${esc(n.notification?.body || n.body || "")}</div>${n.statusText ? `<div class="small mt"><span class="tag ok">${esc(n.statusText)}</span></div>` : ""}</div>`
           )
           .join("")
       : `<div class="muted small">暂无通知记录</div>`;
@@ -913,6 +913,16 @@
 
   // Approvals
   $("draft-status-filter").addEventListener("change", () => void refreshApprovals());
+  $("owner-test-card-btn").addEventListener("click", async () => {
+    $("owner-test-msg").textContent = "发送中...";
+    try {
+      const res = await api("/api/owner/test-card", { method: "POST", body: "{}" });
+      $("owner-test-msg").textContent = `已发送到手机飞书 (${res.cardMsgId || "ok"})`;
+      await refreshApprovals();
+    } catch (err) {
+      $("owner-test-msg").textContent = `发送失败: ${err.message}`;
+    }
+  });
 
   // Policy simulator & save
   $("sim-run-btn").addEventListener("click", async () => {

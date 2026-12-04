@@ -73,12 +73,29 @@ export class OwnerBotAdapter implements OwnerNotifyPort {
     const domain = this.cfg.domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu;
     const dispatcher = new lark.EventDispatcher({}).register({
       "card.action.trigger": async (data: Record<string, unknown>) => {
+        const actionObj = ((data.action ?? data) as Record<string, unknown>) || {};
+        const value = ((actionObj.value ?? {}) as Record<string, unknown>) || {};
+        if (value.kind === "owner.test_ping") {
+          const ctxObj = (data.context ?? {}) as Record<string, unknown>;
+          const msgId = String(ctxObj.open_message_id ?? data.open_message_id ?? "");
+          const rec = msgId ? this.records.get(msgId) : undefined;
+          if (rec) {
+            void this.updateCard(msgId, "✅ 手机端卡片回调验证通过！");
+          }
+          return {
+            toast: { type: "success", content: "✅ 回调链路验证通过！" },
+          };
+        }
+
         const parsed = parseCardCallbackToControlAction(data);
         if (!parsed) {
           return { toast: { type: "info", content: "未识别的卡片操作" } };
         }
-        await this.dispatchControlAction(parsed.action, parsed.payload);
-        return { toast: { type: "success", content: "已提交处理" } };
+        // Dispatch asynchronously so Feishu's 3s callback deadline never times out during outbound sends
+        void Promise.resolve(this.dispatchControlAction(parsed.action, parsed.payload)).catch((err) => {
+          console.error("[owner-bot] control action error:", err);
+        });
+        return { toast: { type: "success", content: "已收到指令，正在执行..." } };
       },
     } as Record<string, (data: unknown) => Promise<unknown>>);
 
@@ -86,7 +103,7 @@ export class OwnerBotAdapter implements OwnerNotifyPort {
       appId: this.cfg.appId,
       appSecret: this.cfg.appSecret,
       domain,
-      loggerLevel: lark.LoggerLevel.warn,
+      loggerLevel: lark.LoggerLevel.info,
     });
     await this.wsClient.start({ eventDispatcher: dispatcher });
   }
@@ -180,6 +197,24 @@ export class OwnerBotAdapter implements OwnerNotifyPort {
           feishuEnabled: this.isFeishuEnabled(),
           notifications: this.listNotifications(limit),
         });
+        return true;
+      }
+      if (ctx.method === "POST" && ctx.pathname === "/api/owner/test-card") {
+        if (!this.isFeishuEnabled()) {
+          ctx.sendJson(400, { error: "owner_bot_feishu_not_configured" });
+          return true;
+        }
+        const traceId = `test_card_${randomUUID().slice(0, 8)}`;
+        const res = await this.notify({
+          kind: "alert",
+          title: "🔔 KK Bot 审批卡片链路测试",
+          body: "如果你在手机飞书看到了这张卡片，说明 **OwnerBot 推送** 已通！\n\n请点击下方按钮验证 **手机端回调** 是否畅通。",
+          traceId,
+          actions: [
+            { id: "owner.test_ping", label: "✅ 点击验证手机回调", style: "primary" },
+          ],
+        });
+        ctx.sendJson(200, { ok: true, traceId, cardMsgId: res.cardMsgId });
         return true;
       }
       return false;
