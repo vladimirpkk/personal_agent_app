@@ -76,7 +76,9 @@ export class ConsoleWebServer {
     const srv = this.server;
     this.server = null;
     this.boundPort = 0;
-    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    const closed = new Promise<void>((resolve) => srv.close(() => resolve()));
+    srv.closeAllConnections?.();
+    await closed;
   }
 
   private handleRequest(req: IncomingMessage, res: ServerResponse): void {
