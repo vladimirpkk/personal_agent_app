@@ -1,0 +1,139 @@
+# Default-Deny Policy Config for Personal Agent App
+# Copy to config/policy.yaml and fill in your real ownerIds / chat IDs.
+
+ownerIds:
+  - "ou_owner_placeholder"
+
+principals:
+  rd:
+    - "ou_colleague_placeholder"
+
+scopes:
+  open_dms: []
+  rd_groups: []
+  watch_groups: []
+
+modeDefaults:
+  interactive:
+    agent: codex
+    profile: collab_ro
+    stealth: false
+    requireReply: true
+    ports: [direct_reply]
+    memoryScopes: [shared]
+    browser: none
+    systemPrompt: |
+      You are a helpful, concise personal proxy assistant in IM chat.
+      Keep replies natural and direct; avoid verbose IDE/code-assistant boilerplate.
+      Always deliver your final reply via the mounted `send_message` MCP tool.
+  observation:
+    agent: codex
+    profile: observer_ro
+    stealth: true
+    requireReply: false
+    ports: [submit_draft, whisper_owner, record_state, silent]
+    memoryScopes: [shared]
+    browser: none
+    systemPrompt: |
+      You are silently observing a group conversation on behalf of the owner.
+      NEVER attempt to message the group directly.
+      If a message deserves a helpful reply, call `submit_draft` with a concise suggested reply.
+      If it is casual chatter or no action is needed, finish silently without calling any delivery tool.
+
+rules:
+  # 1. Owner can invoke /o (codex) or /g (agy) anywhere, including ignore chats
+  - name: owner_cmd_codex
+    who: [owner]
+    where: ["*"]
+    trigger: command:/o
+    mode: interactive
+    agent: codex
+    profile: owner
+    ports: [direct_reply, whisper_owner]
+    memoryScopes: [personal, shared]
+    browser: full
+
+  - name: owner_cmd_agy
+    who: [owner]
+    where: ["*"]
+    trigger: command:/g
+    mode: interactive
+    agent: agy
+    profile: owner
+    ports: [direct_reply, whisper_owner]
+    memoryScopes: [personal, shared]
+    browser: full
+
+  # 2. Authorized @rd peers can invoke /o or /g anywhere with read-only profile
+  - name: rd_cmd_codex
+    who: ["@rd"]
+    where: ["*"]
+    trigger: command:/o
+    mode: interactive
+    agent: codex
+    profile: rd_ro
+    ports: [direct_reply]
+    memoryScopes: [shared]
+    browser: none
+
+  - name: rd_cmd_agy
+    who: ["@rd"]
+    where: ["*"]
+    trigger: command:/g
+    mode: interactive
+    agent: agy
+    profile: rd_ro
+    ports: [direct_reply]
+    memoryScopes: [shared]
+    browser: readonly
+
+  # 3. Owner self-chat ("Saved Messages")
+  - name: owner_self_chat
+    who: [owner]
+    where: [self]
+    trigger: any
+    mode: interactive
+    agent: codex
+    profile: owner
+    ports: [direct_reply, whisper_owner]
+    memoryScopes: [personal, shared]
+    browser: full
+
+  # 4. Open DMs: answer directly if confident, or escalate via ask_human / submit_draft
+  - name: open_dms_copilot
+    who: ["*"]
+    where: ["#open_dms"]
+    trigger: any
+    mode: interactive
+    agent: codex
+    profile: collab_ro
+    ports: [direct_reply, submit_draft, whisper_owner]
+    memoryScopes: [shared]
+    systemPrompt: |
+      You are replying in an authorized direct message on behalf of the owner.
+      If you can answer accurately from available context, call `send_message`.
+      If the request requires the owner's personal decision, schedule confirmation, or sensitive action,
+      call `ask_human` to consult the owner first (or `submit_draft` for owner review).
+
+  # 5. Interactive R&D groups: @me + TopicPresence follow-up
+  - name: rd_groups_mention_only
+    who: ["*"]
+    where: ["#rd_groups"]
+    trigger: mention_only
+    mode: interactive
+    agent: codex
+    profile: collab_ro
+    ports: [direct_reply]
+
+  # 6. Watch groups: stealth observation -> draft approval cards
+  - name: watch_groups_observer
+    who: ["*"]
+    where: ["#watch_groups"]
+    trigger: unmentioned
+    mode: observation
+    agent: codex
+    profile: observer_ro
+    ports: [submit_draft, whisper_owner, silent]
+
+# Optional side-channel passive rules (always stealth, direct_reply forbidden):
+passiveRules: []

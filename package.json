@@ -1,0 +1,25 @@
+{
+  "name": "personal-agent-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Personal Proxy Agent runtime application: agent-core, OwnerBot, gateway adapters, and agent-console",
+  "scripts": {
+    "clean": "rm -rf dist",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/src/main.js",
+    "dev": "npm run build && node dist/src/main.js",
+    "test": "npm run build && node --test dist/tests/*.test.js"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.59.0",
+    "agent-framework-acp": "file:../agent_framework_acp",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.0",
+    "typescript": "^5.8.3"
+  }
+}

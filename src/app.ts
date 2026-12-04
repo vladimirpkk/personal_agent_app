@@ -1,0 +1,296 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  AcpClientManager,
+  AdminHttpServer,
+  HumanEscalationBroker,
+  KernelStore,
+  ObservabilityBus,
+  PermissionBroker,
+  SessionRuntime,
+  type AcpBackend,
+  type AcpWorkerConfig,
+  type AdminRouteHandler,
+} from "agent-framework-acp/kernel";
+import {
+  ChatProxyOrchestrator,
+  createChatProxyAdminRoutes,
+  createOwnerNotifyApprover,
+  createOwnerNotifyEscalationBridge,
+  loadPolicyFile,
+  loadWorkersFile,
+  PolicyEngine,
+  PolicyHotReloader,
+  type ChannelGatewayPort,
+  type PolicyConfig,
+} from "agent-framework-acp/presets/chat-proxy";
+import { ConsoleWebServer } from "./console/static-routes.js";
+import { HttpWsGatewayClient, type HttpWsGatewayClientOptions } from "./gateways/http-ws-gateway.js";
+import { LocalDevGateway } from "./gateways/local-dev-gateway.js";
+import { OwnerBotAdapter, type OwnerBotConfig } from "./owner-bot/owner-bot-adapter.js";
+
+export interface PersonalAgentAppOptions {
+  /** SQLite WAL path (defaults to `:memory:` when omitted in tests). */
+  dbPath: string;
+  /** Either pass PolicyConfig directly or load from `policyFile`. */
+  policy?: PolicyConfig;
+  policyFile?: string;
+  /** Enable fs.watch hot reload when `policyFile` is provided. Default true. */
+  watchPolicy?: boolean;
+  /** Either pass a custom AcpBackend (tests), `workers`, or `workersFile`. */
+  acpBackend?: AcpBackend;
+  workers?: AcpWorkerConfig[];
+  workersFile?: string;
+  /** Gateway mode: `"local-dev"` (default) or `"http-ws"` pointing to isolated lark-gateway. */
+  gatewayMode?: "local-dev" | "http-ws";
+  httpWsGateway?: HttpWsGatewayClientOptions;
+  /** OwnerBot configuration (optional; falls back to console-only mode when unset). */
+  ownerBot?: OwnerBotConfig;
+  /** Console & Admin HTTP configuration. */
+  consoleHost?: string;
+  consolePort?: number;
+  adminAuthToken?: string;
+  /** Coalescer timing overrides (handy for fast tests). */
+  interactiveWindowMs?: number;
+  observationDebounceMs?: number;
+  /** Public directory for `agent-console` UI assets. */
+  publicDir?: string;
+}
+
+/**
+ * Top-level runnable Personal Proxy Agent application wiring:
+ * - Layer 1: `KernelStore`, `ObservabilityBus`, `PermissionBroker`, `HumanEscalationBroker`,
+ *   `AcpClientManager`, `SessionRuntime`, `AdminHttpServer`
+ * - Layer 2: `PolicyEngine` (+ `PolicyHotReloader`), `ChatProxyOrchestrator`
+ * - App Adapters: `OwnerBotAdapter`, `LocalDevGateway` / `HttpWsGatewayClient`, `ConsoleWebServer`
+ */
+export class PersonalAgentApp {
+  readonly store: KernelStore;
+  readonly observability: ObservabilityBus;
+  readonly ownerBot: OwnerBotAdapter;
+  readonly permissionBroker: PermissionBroker;
+  readonly escalationBroker: HumanEscalationBroker;
+  readonly runtime: SessionRuntime;
+  readonly policy: PolicyEngine;
+  readonly policyReloader?: PolicyHotReloader;
+  readonly gateway: ChannelGatewayPort;
+  readonly localDevGateway?: LocalDevGateway;
+  readonly orchestrator: ChatProxyOrchestrator;
+  readonly adminServer: AdminHttpServer;
+  readonly consoleServer?: ConsoleWebServer;
+
+  private started = false;
+
+  constructor(private readonly opts: PersonalAgentAppOptions) {
+    this.store = new KernelStore(opts.dbPath);
+    this.observability = new ObservabilityBus();
+    this.ownerBot = new OwnerBotAdapter(opts.ownerBot);
+
+    this.permissionBroker = new PermissionBroker({
+      approver: createOwnerNotifyApprover(this.ownerBot),
+      observability: this.observability,
+    });
+    this.escalationBroker = new HumanEscalationBroker({
+      notifier: createOwnerNotifyEscalationBridge(this.ownerBot),
+      observability: this.observability,
+    });
+
+    const acp = this.resolveAcpBackend(opts);
+    this.runtime = new SessionRuntime({
+      acp,
+      store: this.store,
+      observability: this.observability,
+      lanes: { interactive: 4, observe: 2, schedule: 2 },
+    });
+
+    const policyConfig = this.resolvePolicyConfig(opts);
+    this.policy = new PolicyEngine(policyConfig);
+    if (opts.policyFile && fs.existsSync(opts.policyFile)) {
+      this.policyReloader = new PolicyHotReloader(opts.policyFile, this.policy);
+    }
+
+    if (opts.gatewayMode === "http-ws") {
+      if (!opts.httpWsGateway) {
+        throw new Error('gatewayMode="http-ws" requires httpWsGateway configuration');
+      }
+      this.gateway = new HttpWsGatewayClient(opts.httpWsGateway);
+    } else {
+      this.localDevGateway = new LocalDevGateway();
+      this.gateway = this.localDevGateway;
+    }
+
+    this.orchestrator = new ChatProxyOrchestrator({
+      runtime: this.runtime,
+      gateway: this.gateway,
+      policy: this.policy,
+      ownerNotify: this.ownerBot,
+      permissionBroker: this.permissionBroker,
+      escalationBroker: this.escalationBroker,
+      coalescerConfig: {
+        interactiveWindowMs: opts.interactiveWindowMs ?? 250,
+        observationDebounceMs: opts.observationDebounceMs ?? 15_000,
+      },
+      schedulePollIntervalMs: 5_000,
+      fallbackReplyText: "抱歉，本次处理出现异常，请稍后再试或查看后台 Trace。",
+    });
+
+    const extraRoutes: AdminRouteHandler[] = [
+      ...createChatProxyAdminRoutes(this.orchestrator),
+      ...this.ownerBot.createAdminRoutes(),
+      ...(this.localDevGateway ? this.localDevGateway.createAdminRoutes() : []),
+      async (ctx) => {
+        if (ctx.method === "GET" && ctx.pathname === "/api/app/info") {
+          ctx.sendJson(200, {
+            gatewayMode: this.localDevGateway ? "local-dev" : "http-ws",
+            gatewayProvider: this.gateway.provider,
+            ownerBotFeishuEnabled: this.ownerBot.isFeishuEnabled(),
+            policyRevision: this.policy.getPolicyRevision(),
+            policyFile: opts.policyFile ?? null,
+          });
+          return true;
+        }
+        return false;
+      },
+    ];
+
+    this.adminServer = new AdminHttpServer({
+      runtime: this.runtime,
+      permissionBroker: this.permissionBroker,
+      escalationBroker: this.escalationBroker,
+      host: "127.0.0.1",
+      port: 0,
+      authToken: opts.adminAuthToken,
+      extraRoutes,
+    });
+  }
+
+  async start(): Promise<{ consoleUrl: string; adminPort: number }> {
+    if (this.started) {
+      return {
+        consoleUrl: this.consoleServer?.getUrl() ?? this.adminServer.getBaseUrl(),
+        adminPort: this.adminServer.getPort(),
+      };
+    }
+    this.started = true;
+
+    const adminPort = await this.adminServer.start();
+    const consoleServer = new ConsoleWebServer({
+      adminPort,
+      host: this.opts.consoleHost ?? "127.0.0.1",
+      port: this.opts.consolePort ?? 0,
+      publicDir: this.opts.publicDir,
+    });
+    await consoleServer.start();
+    (this as { consoleServer?: ConsoleWebServer }).consoleServer = consoleServer;
+
+    await this.ownerBot.start((ev) => this.orchestrator.handleGatewayEvent(ev));
+    await this.orchestrator.start();
+    if (this.policyReloader && this.opts.watchPolicy !== false) {
+      this.policyReloader.startWatching();
+    }
+
+    return {
+      consoleUrl: consoleServer.getUrl(),
+      adminPort,
+    };
+  }
+
+  async stop(): Promise<void> {
+    if (!this.started) return;
+    this.started = false;
+    this.policyReloader?.stop();
+    await this.ownerBot.stop();
+    await this.orchestrator.stop();
+    await this.consoleServer?.stop();
+    await this.adminServer.stop();
+    this.store.close();
+  }
+
+  private resolveAcpBackend(opts: PersonalAgentAppOptions): AcpBackend {
+    if (opts.acpBackend) return opts.acpBackend;
+    let workers: AcpWorkerConfig[] = opts.workers ?? [];
+    if (workers.length === 0 && opts.workersFile && fs.existsSync(opts.workersFile)) {
+      workers = loadWorkersFile(opts.workersFile);
+    }
+    return new AcpClientManager({
+      workers,
+      observability: this.observability,
+      permissionBroker: this.permissionBroker,
+    });
+  }
+
+  private resolvePolicyConfig(opts: PersonalAgentAppOptions): PolicyConfig {
+    if (opts.policy) return opts.policy;
+    if (opts.policyFile && fs.existsSync(opts.policyFile)) {
+      return loadPolicyFile(opts.policyFile);
+    }
+    // Safe Default-Deny bootstrap fallback if no YAML file has been created yet
+    return {
+      ownerIds: ["ou_owner_placeholder"],
+      modeDefaults: {
+        interactive: {
+          agent: "codex",
+          profile: "collab_ro",
+          stealth: false,
+          requireReply: true,
+          ports: ["direct_reply"],
+          memoryScopes: ["shared"],
+        },
+        observation: {
+          agent: "codex",
+          profile: "observer_ro",
+          stealth: true,
+          requireReply: false,
+          ports: ["submit_draft", "whisper_owner", "silent"],
+          memoryScopes: ["shared"],
+        },
+      },
+      rules: [
+        {
+          name: "owner_cmd_codex",
+          who: ["owner"],
+          where: ["*"],
+          trigger: "command:/o",
+          mode: "interactive",
+          agent: "codex",
+          profile: "owner",
+          ports: ["direct_reply", "whisper_owner"],
+          memoryScopes: ["personal", "shared"],
+          browser: "full",
+        },
+        {
+          name: "owner_cmd_agy",
+          who: ["owner"],
+          where: ["*"],
+          trigger: "command:/g",
+          mode: "interactive",
+          agent: "agy",
+          profile: "owner",
+          ports: ["direct_reply", "whisper_owner"],
+          memoryScopes: ["personal", "shared"],
+          browser: "full",
+        },
+        {
+          name: "owner_self_chat",
+          who: ["owner"],
+          where: ["self"],
+          trigger: "any",
+          mode: "interactive",
+          agent: "codex",
+          profile: "owner",
+          ports: ["direct_reply", "whisper_owner"],
+          memoryScopes: ["personal", "shared"],
+          browser: "full",
+        },
+      ],
+    };
+  }
+}
+
+export function resolveDefaultConfigPath(filename: string): string | undefined {
+  const cwdCandidate = path.resolve(process.cwd(), "config", filename);
+  if (fs.existsSync(cwdCandidate)) return cwdCandidate;
+  const exampleCandidate = path.resolve(process.cwd(), "config", filename.replace(/\.yaml$/, ".example.yaml"));
+  if (fs.existsSync(exampleCandidate)) return exampleCandidate;
+  return undefined;
+}

@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agent Console · ACP Runtime Control Plane</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="auth-modal" class="modal hidden">
+      <div class="modal-card">
+        <h2>控制台访问鉴权</h2>
+        <p class="muted">当前服务已启用 Bearer Token，请输入 `ADMIN_TOKEN` 继续。</p>
+        <input id="auth-token-input" type="password" placeholder="输入 ADMIN_TOKEN" />
+        <div class="row end">
+          <button id="auth-submit-btn" class="btn primary">登录</button>
+        </div>
+        <div id="auth-error" class="error-text"></div>
+      </div>
+    </div>
+
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-dot"></div>
+          <div>
+            <div class="brand-title">Agent Console</div>
+            <div class="brand-sub">ACP Runtime v0.3</div>
+          </div>
+        </div>
+
+        <nav class="nav">
+          <button class="nav-item active" data-tab="overview">实时大盘</button>
+          <button class="nav-item" data-tab="approvals">
+            审批与求助 <span id="badge-approvals" class="badge hidden">0</span>
+          </button>
+          <button class="nav-item" data-tab="sessions">会话与历史挂载</button>
+          <button class="nav-item" data-tab="policy">规则与试算</button>
+          <button id="nav-sandbox" class="nav-item hidden" data-tab="sandbox">消息联调</button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="sse-status">
+            <span id="sse-dot" class="status-dot"></span>
+            <span id="sse-label">SSE 连接中...</span>
+          </div>
+          <div id="sidebar-meta" class="muted small"></div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <div>
+            <h1 id="page-title">实时大盘</h1>
+            <div id="page-subtitle" class="muted small">ACP Workers · 多泳道调度 · 实时事件流</div>
+          </div>
+          <div class="row">
+            <span id="rev-pill" class="pill">rev: -</span>
+            <button id="refresh-btn" class="btn">刷新</button>
+          </div>
+        </header>
+
+        <!-- TAB 1: OVERVIEW -->
+        <section id="tab-overview" class="tab-panel">
+          <div class="kpi-grid">
+            <div class="card kpi">
+              <div class="kpi-label">在途 Turn</div>
+              <div id="kpi-active" class="kpi-value">0</div>
+            </div>
+            <div class="card kpi">
+              <div class="kpi-label">待审草稿</div>
+              <div id="kpi-drafts" class="kpi-value">0</div>
+            </div>
+            <div class="card kpi">
+              <div class="kpi-label">待处理求助 / 权限</div>
+              <div id="kpi-escalations" class="kpi-value">0</div>
+            </div>
+            <div class="card kpi">
+              <div class="kpi-label">持久化会话</div>
+              <div id="kpi-sessions" class="kpi-value">0</div>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div class="card">
+              <h3>ACP Workers</h3>
+              <div id="workers-list" class="stack"></div>
+            </div>
+            <div class="card">
+              <h3>多泳道并发（Scheduler）</h3>
+              <div id="lanes-list" class="stack"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>在途 Turn（可实时打断）</h3>
+            <div id="active-turns-list" class="stack"></div>
+          </div>
+
+          <div class="two-col">
+            <div class="card">
+              <div class="row between">
+                <h3>实时事件流（SSE）</h3>
+                <button id="clear-sse-btn" class="btn small">清空</button>
+              </div>
+              <div id="sse-feed" class="log-box"></div>
+            </div>
+            <div class="card">
+              <h3>最近完成 Turn</h3>
+              <div id="recent-results" class="stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: APPROVALS -->
+        <section id="tab-approvals" class="tab-panel hidden">
+          <div class="card">
+            <h3>人工求助（ask_human）</h3>
+            <div id="escalations-list" class="stack"></div>
+          </div>
+
+          <div class="card">
+            <h3>高危工具权限审批（PermissionBroker）</h3>
+            <div id="permissions-list" class="stack"></div>
+          </div>
+
+          <div class="card">
+            <div class="row between">
+              <h3>草稿审批箱（DraftOutbox）</h3>
+              <select id="draft-status-filter">
+                <option value="pending">仅看待审批 (pending)</option>
+                <option value="">全部状态</option>
+                <option value="sent">已发送 (sent)</option>
+                <option value="superseded_by_owner">已被主人覆盖</option>
+                <option value="rejected">已丢弃</option>
+              </select>
+            </div>
+            <div id="drafts-list" class="stack"></div>
+          </div>
+
+          <div class="card">
+            <h3>OwnerBot 最近通知记录</h3>
+            <div id="owner-notifs-list" class="stack"></div>
+          </div>
+        </section>
+
+        <!-- TAB 3: SESSIONS -->
+        <section id="tab-sessions" class="tab-panel hidden">
+          <div class="card">
+            <h3>挂载历史 ACP Session（session/load 续聊）</h3>
+            <div class="form-grid">
+              <label>
+                <span>Worker ID</span>
+                <input id="attach-agent" value="codex" placeholder="codex / agy" />
+              </label>
+              <label>
+                <span>目标 SessionKey</span>
+                <input id="attach-session-key" placeholder="chat:local:oc_xxx:main:interactive:owner:codex:rev" />
+              </label>
+              <label>
+                <span>历史 ACP Session ID</span>
+                <input id="attach-acp-id" placeholder="从下方历史列表选择或粘贴" />
+              </label>
+            </div>
+            <div class="row">
+              <button id="load-past-btn" class="btn">拉取 Worker 历史列表</button>
+              <button id="attach-btn" class="btn primary">挂载此会话</button>
+              <span id="attach-msg" class="muted small"></span>
+            </div>
+            <div id="past-sessions-list" class="stack mt"></div>
+          </div>
+
+          <div class="card">
+            <h3>当前已持久化会话（acp_sessions）</h3>
+            <div id="sessions-table" class="stack"></div>
+          </div>
+        </section>
+
+        <!-- TAB 4: POLICY -->
+        <section id="tab-policy" class="tab-panel hidden">
+          <div class="card">
+            <h3>规则演练器（Rule Simulator）</h3>
+            <div class="form-grid">
+              <label>
+                <span>发送者 ID</span>
+                <input id="sim-sender" value="ou_owner_placeholder" />
+              </label>
+              <label>
+                <span>会话 ID</span>
+                <input id="sim-chat" value="oc_unconfigured" />
+              </label>
+              <label>
+                <span>会话类型</span>
+                <select id="sim-chat-type">
+                  <option value="group">group（群聊）</option>
+                  <option value="p2p">p2p（私聊）</option>
+                  <option value="self">self（自聊）</option>
+                  <option value="topic_group">topic_group（话题群）</option>
+                </select>
+              </label>
+              <label>
+                <span>消息内容</span>
+                <input id="sim-content" value="/g 检查当前状态" />
+              </label>
+            </div>
+            <div class="row">
+              <label class="checkbox"><input id="sim-atme" type="checkbox" /> @我 (atMe)</label>
+              <label class="checkbox"><input id="sim-topic" type="checkbox" /> 已有 TopicPresence</label>
+              <button id="sim-run-btn" class="btn primary">运行规则试算</button>
+            </div>
+            <pre id="sim-output" class="code-box mt">点击「运行规则试算」查看主规则与旁路规则命中结果</pre>
+          </div>
+
+          <div class="card">
+            <div class="row between">
+              <h3>实时策略配置（JSON，热更新含安全不变量校验）</h3>
+              <button id="policy-save-btn" class="btn primary">校验并热更新</button>
+            </div>
+            <textarea id="policy-editor" rows="18" class="code-editor"></textarea>
+            <div id="policy-save-msg" class="muted small mt"></div>
+          </div>
+        </section>
+
+        <!-- TAB 5: DEV SANDBOX (local-dev mode only) -->
+        <section id="tab-sandbox" class="tab-panel hidden">
+          <div class="two-col">
+            <div class="card">
+              <h3>发送模拟入站消息</h3>
+              <div class="form-grid single">
+                <label>
+                  <span>会话 ID</span>
+                  <input id="dev-chat" value="oc_test_group" />
+                </label>
+                <label>
+                  <span>会话类型</span>
+                  <select id="dev-chat-type">
+                    <option value="group">group</option>
+                    <option value="p2p">p2p</option>
+                    <option value="self">self（自聊）</option>
+                  </select>
+                </label>
+                <label>
+                  <span>发送者 ID</span>
+                  <input id="dev-sender" value="ou_owner_placeholder" />
+                </label>
+                <label>
+                  <span>消息内容</span>
+                  <textarea id="dev-content" rows="3" placeholder="例如：/g 你好，简单介绍下自己"></textarea>
+                </label>
+              </div>
+              <div class="row">
+                <label class="checkbox"><input id="dev-self-account" type="checkbox" checked /> 本人账号</label>
+                <label class="checkbox"><input id="dev-atme" type="checkbox" /> @我</label>
+              </div>
+              <div class="row mt">
+                <button id="dev-send-btn" class="btn primary">发送入站消息</button>
+                <button id="dev-owner-yield-btn" class="btn">模拟主人手动回复 (OwnerYield)</button>
+              </div>
+              <div id="dev-status" class="muted small mt"></div>
+            </div>
+
+            <div class="card">
+              <div class="row between">
+                <h3>模拟会话消息流</h3>
+                <button id="dev-refresh-btn" class="btn small">刷新</button>
+              </div>
+              <div id="dev-messages" class="stack"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

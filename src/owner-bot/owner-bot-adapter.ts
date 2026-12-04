@@ -1,0 +1,205 @@
+import { randomUUID } from "node:crypto";
+import * as lark from "@larksuiteoapi/node-sdk";
+import type { AdminRouteHandler } from "agent-framework-acp/kernel";
+import type {
+  ControlActionEvent,
+  OwnerNotification,
+  OwnerNotifyPort,
+} from "agent-framework-acp/presets/chat-proxy";
+import {
+  buildOwnerBotCard,
+  buildUpdatedStatusCard,
+  parseCardCallbackToControlAction,
+} from "./card-builder.js";
+
+export interface OwnerBotConfig {
+  appId?: string;
+  appSecret?: string;
+  /** Owner's Feishu open_id (target for private OwnerBot cards). */
+  ownerOpenId?: string;
+  /** Optional Feishu domain: `"feishu"` (default) or `"lark"`. */
+  domain?: "feishu" | "lark";
+}
+
+export interface RecordedOwnerNotification {
+  id: string;
+  cardMsgId: string;
+  notification: OwnerNotification;
+  statusText?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+/**
+ * Dual-mode OwnerBot adapter implementing `OwnerNotifyPort`:
+ * - Live Feishu Bot mode: sends interactive Schema 2.0 cards via `@larksuiteoapi/node-sdk`
+ *   and listens for card button/form callbacks over long-connection `WSClient`, forwarding
+ *   them straight into `ChatProxyOrchestrator` as `ControlActionEvent`.
+ * - Console-only fallback mode: when Feishu Bot credentials are not configured, records all
+ *   notifications in memory and exposes `GET /api/owner/notifications` for `agent-console`.
+ */
+export class OwnerBotAdapter implements OwnerNotifyPort {
+  private readonly larkClient?: lark.Client;
+  private wsClient?: lark.WSClient;
+  private readonly ownerOpenId?: string;
+  private readonly records = new Map<string, RecordedOwnerNotification>();
+  private readonly maxRecords = 200;
+  private onControlAction?: (event: ControlActionEvent) => void | Promise<void>;
+  private seq = 0;
+
+  constructor(private readonly cfg: OwnerBotConfig = {}) {
+    if (cfg.appId && cfg.appSecret && cfg.ownerOpenId) {
+      const domain = cfg.domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu;
+      this.larkClient = new lark.Client({
+        appId: cfg.appId,
+        appSecret: cfg.appSecret,
+        domain,
+      });
+      this.ownerOpenId = cfg.ownerOpenId;
+    }
+  }
+
+  isFeishuEnabled(): boolean {
+    return Boolean(this.larkClient && this.ownerOpenId);
+  }
+
+  async start(onControlAction: (event: ControlActionEvent) => void | Promise<void>): Promise<void> {
+    this.onControlAction = onControlAction;
+
+    if (!this.cfg.appId || !this.cfg.appSecret || !this.ownerOpenId) {
+      return;
+    }
+
+    const domain = this.cfg.domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu;
+    const dispatcher = new lark.EventDispatcher({}).register({
+      "card.action.trigger": async (data: Record<string, unknown>) => {
+        const parsed = parseCardCallbackToControlAction(data);
+        if (!parsed) {
+          return { toast: { type: "info", content: "未识别的卡片操作" } };
+        }
+        await this.dispatchControlAction(parsed.action, parsed.payload);
+        return { toast: { type: "success", content: "已提交处理" } };
+      },
+    } as Record<string, (data: unknown) => Promise<unknown>>);
+
+    this.wsClient = new lark.WSClient({
+      appId: this.cfg.appId,
+      appSecret: this.cfg.appSecret,
+      domain,
+      loggerLevel: lark.LoggerLevel.warn,
+    });
+    await this.wsClient.start({ eventDispatcher: dispatcher });
+  }
+
+  async stop(): Promise<void> {
+    this.onControlAction = undefined;
+    if (this.wsClient) {
+      try {
+        (this.wsClient as unknown as { close?: () => void }).close?.();
+      } catch {
+        // Ignore SDK close differences
+      }
+      this.wsClient = undefined;
+    }
+  }
+
+  async notify(notification: OwnerNotification): Promise<{ cardMsgId?: string }> {
+    const id = `notif_${randomUUID().slice(0, 10)}`;
+    let cardMsgId = `local_card_${id}`;
+
+    if (this.larkClient && this.ownerOpenId) {
+      const card = buildOwnerBotCard(notification);
+      const resp = await this.larkClient.im.message.create({
+        params: { receive_id_type: "open_id" },
+        data: {
+          receive_id: this.ownerOpenId,
+          msg_type: "interactive",
+          content: JSON.stringify(card),
+        },
+      });
+      if (resp?.data?.message_id) {
+        cardMsgId = resp.data.message_id;
+      }
+    }
+
+    const now = Date.now();
+    this.records.set(cardMsgId, {
+      id,
+      cardMsgId,
+      notification,
+      createdAtMs: now,
+      updatedAtMs: now,
+    });
+    if (this.records.size > this.maxRecords) {
+      const oldestKey = this.records.keys().next().value;
+      if (oldestKey) this.records.delete(oldestKey);
+    }
+
+    return { cardMsgId };
+  }
+
+  async updateCard(cardMsgId: string, statusText: string): Promise<void> {
+    const rec = this.records.get(cardMsgId);
+    if (rec) {
+      rec.statusText = statusText;
+      rec.updatedAtMs = Date.now();
+    }
+
+    if (this.larkClient && rec && !cardMsgId.startsWith("local_card_")) {
+      try {
+        const updatedCard = buildUpdatedStatusCard(rec.notification, statusText);
+        await this.larkClient.im.message.patch({
+          path: { message_id: cardMsgId },
+          data: { content: JSON.stringify(updatedCard) },
+        });
+      } catch {
+        // Best-effort card refresh
+      }
+    }
+  }
+
+  listNotifications(limit = 50): RecordedOwnerNotification[] {
+    return [...this.records.values()].slice(-limit).reverse();
+  }
+
+  /**
+   * Simulates or dispatches a Feishu card callback directly (also used in tests).
+   */
+  async handleRawCardCallback(callbackData: Record<string, unknown>): Promise<boolean> {
+    const parsed = parseCardCallbackToControlAction(callbackData);
+    if (!parsed) return false;
+    await this.dispatchControlAction(parsed.action, parsed.payload);
+    return true;
+  }
+
+  createAdminRoutes(): AdminRouteHandler[] {
+    const handler: AdminRouteHandler = async (ctx) => {
+      if (ctx.method === "GET" && ctx.pathname === "/api/owner/notifications") {
+        const limit = Number.parseInt(ctx.url.searchParams.get("limit") ?? "50", 10) || 50;
+        ctx.sendJson(200, {
+          feishuEnabled: this.isFeishuEnabled(),
+          notifications: this.listNotifications(limit),
+        });
+        return true;
+      }
+      return false;
+    };
+    return [handler];
+  }
+
+  private async dispatchControlAction(
+    action: ControlActionEvent["action"],
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    if (!this.onControlAction) return;
+    await this.onControlAction({
+      type: "control.action",
+      seq: ++this.seq,
+      traceId: `ownerbot_${randomUUID().slice(0, 8)}`,
+      accountId: "ownerbot",
+      eventTimeMs: Date.now(),
+      action,
+      payload,
+    });
+  }
+}
