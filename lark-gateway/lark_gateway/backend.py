@@ -6,9 +6,12 @@ Zero Agent, Wiki, Memory, Plugin, or Web logic from LarkAgentX is loaded or star
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -121,6 +124,8 @@ class LarkxTransportBackend:
         self._user_names: dict[tuple[str, str], str] = {}
         self._chat_meta_cache: dict[str, dict[str, Any]] = {}
         self._dm_chat_by_user: dict[str, str] = {}
+        self._qr_sessions: dict[str, dict[str, Any]] = {}
+        self._qr_tasks: dict[str, asyncio.Task[None]] = {}
 
     @property
     def state(self) -> str:
@@ -156,6 +161,106 @@ class LarkxTransportBackend:
         if self._error:
             out["error"] = self._error
         return out
+
+    async def start_qr_login(self, *, region: str | None = None) -> dict[str, Any]:
+        """Initialize a Feishu/Lark QR login flow and return a PNG data URL for Web Console display."""
+        import qrcode
+        from larkx.auth import QR_STATUS_NAMES, LarkAuth, QrLogin
+        from larkx.region import get_region
+
+        target_region = region or self.region
+        reg = get_region(target_region)
+        qr = await asyncio.to_thread(QrLogin, reg)
+
+        img = qrcode.make(qr.qr_content)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        session_id = f"qr_{uuid.uuid4().hex[:12]}"
+        state_entry: dict[str, Any] = {
+            "sessionId": session_id,
+            "region": reg.name,
+            "status": "waiting",
+            "statusLabel": QR_STATUS_NAMES.get(1, "等待扫码"),
+            "qrImageDataUrl": f"data:image/png;base64,{b64}",
+            "createdAtMs": int(time.time() * 1000),
+            "userId": "",
+            "error": "",
+        }
+        self._qr_sessions[session_id] = state_entry
+
+        def _on_status(code: Any, _step: Any) -> None:
+            status_map = {
+                0: "success",
+                1: "waiting",
+                2: "scanned",
+                3: "cancelled",
+                4: "error",
+                5: "expired",
+            }
+            state_entry["status"] = status_map.get(code, "waiting")
+            state_entry["statusLabel"] = QR_STATUS_NAMES.get(code, str(code))
+
+        async def _poll_and_connect() -> None:
+            try:
+                ok, _data = await asyncio.to_thread(qr.wait, 180, 2, _on_status)
+                if not ok:
+                    if state_entry["status"] in ("waiting", "scanned"):
+                        state_entry["status"] = "expired"
+                        state_entry["statusLabel"] = "二维码已过期，请重新生成"
+                    return
+                self.credentials_path.parent.mkdir(parents=True, exist_ok=True)
+                auth = LarkAuth(path=self.credentials_path)
+                await asyncio.to_thread(qr.finish, auth)
+                _chmod_secret(self.credentials_path)
+                self._auth = auth
+                state_entry["userId"] = str(getattr(auth, "user_id", "") or "")
+                state_entry["status"] = "success"
+                state_entry["statusLabel"] = "登录成功，正在连接飞书长连..."
+                # Hot-restart live WS listener immediately with fresh credentials
+                await self.stop()
+                await self.start()
+                state_entry["statusLabel"] = f"登录成功并已连接 (userId={state_entry['userId']})"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                state_entry["status"] = "error"
+                state_entry["error"] = str(exc)
+                state_entry["statusLabel"] = f"登录失败: {exc}"
+                logger.error(f"Web QR login failed: {exc}")
+
+        task = asyncio.create_task(_poll_and_connect())
+        self._qr_tasks[session_id] = task
+        return {
+            "sessionId": session_id,
+            "region": reg.name,
+            "status": state_entry["status"],
+            "statusLabel": state_entry["statusLabel"],
+            "qrImageDataUrl": state_entry["qrImageDataUrl"],
+        }
+
+    def get_qr_status(self, session_id: str) -> dict[str, Any] | None:
+        entry = self._qr_sessions.get(session_id)
+        if not entry:
+            return None
+        return {
+            "sessionId": entry["sessionId"],
+            "region": entry["region"],
+            "status": entry["status"],
+            "statusLabel": entry["statusLabel"],
+            "userId": entry["userId"],
+            "error": entry["error"],
+            "gatewayState": self._state,
+        }
+
+    async def import_cookie(self, cookie_str: str, *, region: str | None = None) -> dict[str, Any]:
+        target_region = region or self.region
+        msg = await asyncio.to_thread(run_cookie_import, self.credentials_path, cookie_str, region=target_region)
+        self._auth = None
+        await self.stop()
+        await self.start()
+        return {"ok": True, "message": msg, "authStatus": self.auth_status()}
 
     async def start(self) -> None:
         self._stopping = False

@@ -107,6 +107,35 @@
 
         <!-- TAB 1: OVERVIEW & ANALYTICS -->
         <section id="tab-overview" class="tab-panel">
+          <!-- Feishu Gateway Auth & Web QR Scan Card -->
+          <div id="gateway-auth-card" class="card">
+            <div class="row between">
+              <div class="row">
+                <h3 style="margin:0;">飞书个人号通道（lark-gateway）</h3>
+                <span id="gw-auth-badge" class="tag muted">检测中...</span>
+                <span id="gw-auth-detail" class="muted mono small"></span>
+              </div>
+              <div class="row">
+                <select id="gw-qr-region" class="pill" style="cursor:pointer;">
+                  <option value="feishu">飞书（国内）</option>
+                  <option value="lark">Lark（国际）</option>
+                </select>
+                <button id="gw-qr-start-btn" class="btn primary small">网页扫码登录</button>
+              </div>
+            </div>
+            <div id="gw-qr-panel" class="hidden mt" style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--border);">
+              <img id="gw-qr-img" alt="飞书登录二维码" style="width:184px;height:184px;border-radius:10px;background:#fff;padding:8px;" />
+              <div class="stack" style="flex:1;min-width:220px;">
+                <strong id="gw-qr-status-text">请使用手机飞书扫描左侧二维码</strong>
+                <div class="muted small">凭证仅保存在独立的 <span class="mono">lark-gateway</span> 进程（0600 文件），不会经过浏览器或 agent-core。</div>
+                <div class="row">
+                  <button id="gw-qr-refresh-btn" class="btn small">刷新二维码</button>
+                  <button id="gw-qr-close-btn" class="btn small">收起</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="kpi-grid-6">
             <div class="card kpi">
               <div class="kpi-label">入站消息（放行 / 总计）</div>

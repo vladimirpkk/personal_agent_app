@@ -76,6 +76,7 @@ export class PersonalAgentApp {
   readonly policyReloader?: PolicyHotReloader;
   readonly gateway: ChannelGatewayPort;
   readonly localDevGateway?: LocalDevGateway;
+  readonly httpWsGateway?: HttpWsGatewayClient;
   readonly orchestrator: ChatProxyOrchestrator;
   readonly capabilities: CapabilitiesInventory;
   readonly adminServer: AdminHttpServer;
@@ -117,7 +118,8 @@ export class PersonalAgentApp {
       if (!opts.httpWsGateway) {
         throw new Error('gatewayMode="http-ws" requires httpWsGateway configuration');
       }
-      this.gateway = new HttpWsGatewayClient(opts.httpWsGateway);
+      this.httpWsGateway = new HttpWsGatewayClient(opts.httpWsGateway);
+      this.gateway = this.httpWsGateway;
     } else {
       this.localDevGateway = new LocalDevGateway();
       this.gateway = this.localDevGateway;
@@ -158,6 +160,69 @@ export class PersonalAgentApp {
             policyRevision: this.policy.getPolicyRevision(),
             policyFile: opts.policyFile ?? null,
           });
+          return true;
+        }
+        if (ctx.method === "GET" && ctx.pathname === "/api/gateway/auth/status") {
+          if (!this.httpWsGateway) {
+            ctx.sendJson(200, {
+              mode: "local-dev",
+              authenticated: false,
+              state: "local_dev",
+            });
+            return true;
+          }
+          try {
+            const st = await this.httpWsGateway.getAuthStatus();
+            ctx.sendJson(200, { mode: "http-ws", ...st });
+          } catch (err) {
+            ctx.sendJson(200, {
+              mode: "http-ws",
+              authenticated: false,
+              state: "unreachable",
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          return true;
+        }
+        if (ctx.method === "POST" && ctx.pathname === "/api/gateway/auth/qr/start") {
+          if (!this.httpWsGateway) {
+            ctx.sendJson(400, { error: "gateway_not_in_http_ws_mode" });
+            return true;
+          }
+          const body = await ctx.readJson();
+          const region = typeof body.region === "string" ? body.region : undefined;
+          const res = await this.httpWsGateway.startQrLogin(region);
+          ctx.sendJson(200, res);
+          return true;
+        }
+        if (ctx.method === "GET" && ctx.pathname === "/api/gateway/auth/qr/status") {
+          if (!this.httpWsGateway) {
+            ctx.sendJson(400, { error: "gateway_not_in_http_ws_mode" });
+            return true;
+          }
+          const sessionId = ctx.url.searchParams.get("sessionId") ?? "";
+          if (!sessionId) {
+            ctx.sendJson(400, { error: "sessionId_required" });
+            return true;
+          }
+          const res = await this.httpWsGateway.getQrStatus(sessionId);
+          ctx.sendJson(200, res);
+          return true;
+        }
+        if (ctx.method === "POST" && ctx.pathname === "/api/gateway/auth/cookie") {
+          if (!this.httpWsGateway) {
+            ctx.sendJson(400, { error: "gateway_not_in_http_ws_mode" });
+            return true;
+          }
+          const body = await ctx.readJson();
+          const cookie = String(body.cookie ?? "").trim();
+          const region = typeof body.region === "string" ? body.region : undefined;
+          if (!cookie) {
+            ctx.sendJson(400, { error: "cookie_required" });
+            return true;
+          }
+          const res = await this.httpWsGateway.importCookie(cookie, region);
+          ctx.sendJson(200, res);
           return true;
         }
         return false;

@@ -16,6 +16,8 @@
   let cachedCapabilities = null;
   let cachedSessions = [];
   let selectedSessionKey = "";
+  let qrPollTimer = null;
+  let activeQrSessionId = "";
 
   const $ = (id) => document.getElementById(id);
 
@@ -186,7 +188,86 @@
 
   // -------------------- Tab Refreshers --------------------
 
+  async function refreshGatewayAuth() {
+    try {
+      const st = await api("/api/gateway/auth/status");
+      const badge = $("gw-auth-badge");
+      const detail = $("gw-auth-detail");
+      const btn = $("gw-qr-start-btn");
+      if (st.mode === "local-dev") {
+        badge.className = "tag info";
+        badge.textContent = "本地沙盒模式 (local-dev)";
+        detail.textContent = "需以 GATEWAY_MODE=http-ws 启动以启用飞书扫码";
+        btn.disabled = true;
+        return;
+      }
+      btn.disabled = false;
+      if (st.authenticated && st.state === "running") {
+        badge.className = "tag ok";
+        badge.textContent = "已连接飞书长连";
+        detail.textContent = `userId=${st.userId || "?"} · region=${st.region || "feishu"}`;
+        btn.textContent = "重新扫码切换账号";
+      } else if (st.state === "unreachable") {
+        badge.className = "tag err";
+        badge.textContent = "lark-gateway 未启动";
+        detail.textContent = st.error || "127.0.0.1:8781 未响应";
+        btn.textContent = "网页扫码登录";
+      } else {
+        badge.className = "tag warn";
+        badge.textContent = st.state === "login_required" ? "未登录（请扫码）" : String(st.state || "等待连接");
+        detail.textContent = st.error || "点击右侧「网页扫码登录」";
+        btn.textContent = "网页扫码登录";
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function stopQrPolling() {
+    if (qrPollTimer) {
+      clearInterval(qrPollTimer);
+      qrPollTimer = null;
+    }
+    activeQrSessionId = "";
+  }
+
+  async function startWebQrLogin() {
+    stopQrPolling();
+    const region = $("gw-qr-region").value || "feishu";
+    $("gw-qr-panel").classList.remove("hidden");
+    $("gw-qr-status-text").textContent = "正在向飞书申请二维码...";
+    $("gw-qr-img").removeAttribute("src");
+    try {
+      const res = await api("/api/gateway/auth/qr/start", {
+        method: "POST",
+        body: JSON.stringify({ region }),
+      });
+      activeQrSessionId = res.sessionId;
+      $("gw-qr-img").src = res.qrImageDataUrl;
+      $("gw-qr-status-text").textContent = res.statusLabel || "请使用手机飞书扫描二维码";
+      qrPollTimer = setInterval(async () => {
+        if (!activeQrSessionId) return;
+        try {
+          const st = await api(`/api/gateway/auth/qr/status?sessionId=${encodeURIComponent(activeQrSessionId)}`);
+          $("gw-qr-status-text").textContent = st.statusLabel || st.status;
+          if (st.status === "success") {
+            stopQrPolling();
+            await refreshGatewayAuth();
+            setTimeout(() => $("gw-qr-panel").classList.add("hidden"), 2500);
+          } else if (st.status === "expired" || st.status === "cancelled" || st.status === "error") {
+            stopQrPolling();
+          }
+        } catch {
+          stopQrPolling();
+        }
+      }, 1500);
+    } catch (err) {
+      $("gw-qr-status-text").textContent = `申请二维码失败：${err.message}`;
+    }
+  }
+
   async function refreshOverview() {
+    void refreshGatewayAuth();
     const hours = Number($("analytics-window").value) || 24;
     const [appInfo, snap, analytics, inboundStats, recentTurns, escs, perms] = await Promise.all([
       api("/api/app/info"),
@@ -749,6 +830,12 @@
   });
 
   $("refresh-btn").addEventListener("click", () => void refreshCurrentTab());
+  $("gw-qr-start-btn").addEventListener("click", () => void startWebQrLogin());
+  $("gw-qr-refresh-btn").addEventListener("click", () => void startWebQrLogin());
+  $("gw-qr-close-btn").addEventListener("click", () => {
+    stopQrPolling();
+    $("gw-qr-panel").classList.add("hidden");
+  });
   $("analytics-window").addEventListener("change", () => void refreshOverview());
   $("clear-sse-btn").addEventListener("click", () => ($("sse-feed").innerHTML = ""));
   $("drawer-close-btn").addEventListener("click", closeTraceDrawer);

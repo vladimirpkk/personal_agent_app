@@ -84,6 +84,28 @@ class FakeBackend:
     async def search_directory(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
         return [{"kind": "user", "id": "u_charlie", "name": "Charlie", "summary": "Platform"}][:limit]
 
+    async def start_qr_login(self, *, region: str | None = None) -> dict[str, Any]:
+        return {
+            "sessionId": "qr_test_1",
+            "region": region or "feishu",
+            "status": "waiting",
+            "statusLabel": "等待扫码",
+            "qrImageDataUrl": "data:image/png;base64,iVBORw0KGgo=",
+        }
+
+    def get_qr_status(self, session_id: str) -> dict[str, Any] | None:
+        if session_id != "qr_test_1":
+            return None
+        return {
+            "sessionId": "qr_test_1",
+            "region": "feishu",
+            "status": "success",
+            "statusLabel": "登录成功",
+            "userId": "u_owner",
+            "error": "",
+            "gatewayState": "running",
+        }
+
 
 def test_http_and_ws_auth_replay_mentions_forward():
     backend = FakeBackend()
@@ -102,10 +124,18 @@ def test_http_and_ws_auth_replay_mentions_forward():
         assert client.get("/v1/auth/status").status_code == 401
         assert client.get("/v1/auth/status", headers={"Authorization": "Bearer wrong"}).status_code == 401
 
-        # Auth status works with Bearer token
+        # Auth status & Web QR login endpoints work with Bearer token
         st = client.get("/v1/auth/status", headers=auth)
         assert st.status_code == 200
         assert st.json()["userId"] == "u_owner"
+
+        qr_start = client.post("/v1/auth/qr/start", headers=auth, json={"region": "feishu"})
+        assert qr_start.status_code == 200
+        assert qr_start.json()["qrImageDataUrl"].startswith("data:image/png;base64,")
+
+        qr_st = client.get("/v1/auth/qr/status?sessionId=qr_test_1", headers=auth)
+        assert qr_st.status_code == 200
+        assert qr_st.json()["status"] == "success"
 
         # Send message with @mentions
         send_resp = client.post(

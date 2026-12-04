@@ -55,6 +55,15 @@ class ContextQueryBody(BaseModel):
     limit: int = 20
 
 
+class QrStartBody(BaseModel):
+    region: str | None = None
+
+
+class CookieImportBody(BaseModel):
+    cookie: str
+    region: str | None = None
+
+
 class TransportBackend(Protocol):
     """Abstract transport interface implemented by `LarkxTransportBackend` and test doubles."""
 
@@ -136,6 +145,33 @@ def create_gateway_app(
     @app.get("/v1/auth/status", dependencies=[Depends(require_auth)])
     async def auth_status() -> dict[str, Any]:
         return backend.auth_status()
+
+    @app.post("/v1/auth/qr/start", dependencies=[Depends(require_auth)])
+    async def auth_qr_start(body: QrStartBody | None = None) -> dict[str, Any]:
+        fn = getattr(backend, "start_qr_login", None)
+        if fn is None:
+            raise HTTPException(status_code=501, detail="qr_login_not_supported")
+        return await fn(region=body.region if body else None)
+
+    @app.get("/v1/auth/qr/status", dependencies=[Depends(require_auth)])
+    async def auth_qr_status(sessionId: str = Query(...)) -> dict[str, Any]:
+        fn = getattr(backend, "get_qr_status", None)
+        if fn is None:
+            raise HTTPException(status_code=501, detail="qr_login_not_supported")
+        st = fn(sessionId)
+        if st is None:
+            raise HTTPException(status_code=404, detail="qr_session_not_found")
+        return st
+
+    @app.post("/v1/auth/cookie", dependencies=[Depends(require_auth)])
+    async def auth_cookie_import(body: CookieImportBody) -> dict[str, Any]:
+        fn = getattr(backend, "import_cookie", None)
+        if fn is None:
+            raise HTTPException(status_code=501, detail="cookie_import_not_supported")
+        try:
+            return await fn(body.cookie, region=body.region)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/v1/messages/send", dependencies=[Depends(require_auth)])
     async def send_message(body: SendMessageBody) -> dict[str, Any]:

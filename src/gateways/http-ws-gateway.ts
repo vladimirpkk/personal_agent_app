@@ -135,6 +135,32 @@ export class HttpWsGatewayClient implements ChannelGatewayPort {
     return Array.isArray(resp.results) ? resp.results : [];
   }
 
+  async getAuthStatus(): Promise<Record<string, unknown>> {
+    return (await this.fetchJson("/v1/auth/status", "GET")) as Record<string, unknown>;
+  }
+
+  async startQrLogin(region?: string): Promise<Record<string, unknown>> {
+    return (await this.fetchJson(
+      "/v1/auth/qr/start",
+      "POST",
+      region ? { region } : {}
+    )) as Record<string, unknown>;
+  }
+
+  async getQrStatus(sessionId: string): Promise<Record<string, unknown>> {
+    return (await this.fetchJson(
+      `/v1/auth/qr/status?sessionId=${encodeURIComponent(sessionId)}`,
+      "GET"
+    )) as Record<string, unknown>;
+  }
+
+  async importCookie(cookie: string, region?: string): Promise<Record<string, unknown>> {
+    return (await this.fetchJson("/v1/auth/cookie", "POST", {
+      cookie,
+      ...(region ? { region } : {}),
+    })) as Record<string, unknown>;
+  }
+
   private connectWs(): void {
     if (this.stopped) return;
     const headers: Record<string, string> = {};
