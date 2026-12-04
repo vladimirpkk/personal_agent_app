@@ -75,12 +75,26 @@ export class OwnerBotAdapter implements OwnerNotifyPort {
       "card.action.trigger": async (data: Record<string, unknown>) => {
         const actionObj = ((data.action ?? data) as Record<string, unknown>) || {};
         const value = ((actionObj.value ?? {}) as Record<string, unknown>) || {};
+        const ctxObj = (data.context ?? {}) as Record<string, unknown>;
+        const msgId = String(ctxObj.open_message_id ?? data.open_message_id ?? "");
+        console.log(
+          `[owner-bot] card.action.trigger received: kind=${String(value.kind ?? "")} msgId=${msgId} traceId=${String(value.traceId ?? "")}`
+        );
+
         if (value.kind === "owner.test_ping") {
-          const ctxObj = (data.context ?? {}) as Record<string, unknown>;
-          const msgId = String(ctxObj.open_message_id ?? data.open_message_id ?? "");
-          const rec = msgId ? this.records.get(msgId) : undefined;
+          let rec = msgId ? this.records.get(msgId) : undefined;
+          if (!rec && typeof value.traceId === "string") {
+            rec = [...this.records.values()].find((r) => r.notification.traceId === value.traceId);
+          }
+          const statusText = "✅ 手机端卡片回调验证通过！";
           if (rec) {
-            void this.updateCard(msgId, "✅ 手机端卡片回调验证通过！");
+            rec.statusText = statusText;
+            rec.updatedAtMs = Date.now();
+            const updatedCard = buildUpdatedStatusCard(rec.notification, statusText);
+            return {
+              toast: { type: "success", content: "✅ 回调链路验证通过！" },
+              card: { type: "raw", data: updatedCard },
+            };
           }
           return {
             toast: { type: "success", content: "✅ 回调链路验证通过！" },
