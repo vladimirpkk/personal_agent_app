@@ -96,8 +96,18 @@ export class OwnerBotAdapter implements OwnerNotifyPort {
               card: { type: "raw", data: updatedCard },
             };
           }
+          const fallbackCard = buildUpdatedStatusCard(
+            {
+              kind: "alert",
+              title: "🔔 OwnerBot 审批卡片链路测试",
+              body: "手机端卡片回调验证已收到！",
+              traceId: String(value.traceId ?? "test_card"),
+            },
+            statusText
+          );
           return {
             toast: { type: "success", content: "✅ 回调链路验证通过！" },
+            card: { type: "raw", data: fallbackCard },
           };
         }
 
@@ -119,7 +129,91 @@ export class OwnerBotAdapter implements OwnerNotifyPort {
       domain,
       loggerLevel: lark.LoggerLevel.info,
     });
+    this.installWsFrameBridge(this.wsClient);
     await this.wsClient.start({ eventDispatcher: dispatcher });
+  }
+
+  /**
+   * Logs every inbound WS data frame (event/card) and bridges `type === "card"`
+   * frames through the same EventDispatcher + response encoding path in case
+   * Feishu delivers card callbacks with `type=card` (which `@larksuiteoapi/node-sdk`
+   * otherwise drops via `if (type !== MessageType.event) return`).
+   */
+  private installWsFrameBridge(wsClient: lark.WSClient): void {
+    type WsHeader = { key: string; value: string };
+    type WsFrame = {
+      headers?: WsHeader[];
+      payload?: Uint8Array;
+      [key: string]: unknown;
+    };
+    const wsAny = wsClient as unknown as {
+      handleEventData?: (data: WsFrame) => Promise<void>;
+      dataCache?: {
+        mergeData: (p: {
+          message_id: string;
+          sum: number;
+          seq: number;
+          trace_id: string;
+          data?: Uint8Array;
+        }) => unknown;
+      };
+      eventDispatcher?: {
+        invoke: (data: unknown, opts: { needCheck: boolean }) => Promise<unknown>;
+      };
+      sendMessage?: (frame: WsFrame) => void;
+    };
+    const origHandleEventData = wsAny.handleEventData?.bind(wsClient);
+    if (!origHandleEventData) {
+      return;
+    }
+    wsAny.handleEventData = async (data: WsFrame) => {
+      const hdrList = Array.isArray(data?.headers) ? data.headers : [];
+      const headers: Record<string, string> = {};
+      for (const h of hdrList) {
+        headers[h.key] = h.value;
+      }
+      const { message_id = "", sum = "1", seq = "0", type = "", trace_id = "" } = headers;
+      console.log(
+        `[owner-bot][ws-frame] type=${type} message_id=${message_id} trace_id=${trace_id}`
+      );
+      if (type === "card" && wsAny.dataCache && wsAny.eventDispatcher && wsAny.sendMessage) {
+        let mergedData: unknown;
+        try {
+          mergedData = wsAny.dataCache.mergeData({
+            message_id,
+            sum: Number(sum),
+            seq: Number(seq),
+            trace_id,
+            data: data.payload,
+          });
+        } catch (err) {
+          console.error(`[owner-bot][ws-frame] failed to merge card frame:`, err);
+          return;
+        }
+        if (!mergedData) {
+          return;
+        }
+        const respPayload: { code: number; data?: string } = { code: 200 };
+        const startTime = Date.now();
+        try {
+          const result = await wsAny.eventDispatcher.invoke(mergedData, { needCheck: false });
+          if (result !== undefined && result !== null) {
+            respPayload.data = Buffer.from(JSON.stringify(result)).toString("base64");
+          }
+        } catch (err) {
+          respPayload.code = 500;
+          console.error(`[owner-bot][ws-frame] invoke card frame failed:`, err);
+        }
+        const endTime = Date.now();
+        wsAny.sendMessage({
+          ...data,
+          headers: [...hdrList, { key: "biz_rt", value: String(endTime - startTime) }],
+          payload: new TextEncoder().encode(JSON.stringify(respPayload)),
+        });
+        return;
+      }
+      return origHandleEventData(data);
+    };
   }
 
   async stop(): Promise<void> {
