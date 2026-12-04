@@ -82,6 +82,9 @@
 
     const eventKinds = [
       "turn_lifecycle",
+      "route_selected",
+      "delegation_started",
+      "delegation_completed",
       "tool_start",
       "tool_update",
       "message_chunk",
@@ -119,15 +122,21 @@
     const detail =
       kind === "tool_start"
         ? `tool=${ev.title}`
-        : kind === "turn_lifecycle"
-          ? `phase=${ev.phase}`
-          : kind === "message_chunk"
-            ? ev.text.slice(0, 80)
-            : kind === "escalation_requested"
-              ? `ask_human: ${ev.question}`
-              : kind === "permission_requested"
-                ? `perm(${ev.decision}): ${ev.title}`
-                : JSON.stringify(ev).slice(0, 100);
+        : kind === "route_selected"
+          ? `route(${ev.strategy}) -> ${ev.agent}${ev.reason ? ` (${ev.reason})` : ""}`
+          : kind === "delegation_started"
+            ? `delegate -> ${ev.targetAgent}: ${ev.taskPreview}`
+            : kind === "delegation_completed"
+              ? `delegate done ${ev.targetAgent} (${ev.status}, ${ev.durationMs}ms)`
+              : kind === "turn_lifecycle"
+                ? `phase=${ev.phase}`
+                : kind === "message_chunk"
+                  ? ev.text.slice(0, 80)
+                  : kind === "escalation_requested"
+                    ? `ask_human: ${ev.question}`
+                    : kind === "permission_requested"
+                      ? `perm(${ev.decision}): ${ev.title}`
+                      : JSON.stringify(ev).slice(0, 100);
     const line = `[${fmtTime(ev.ts)}] [${kind}] (${ev.agent || "-"}) ${detail}`;
     state.sseLines.push(line);
     if (state.sseLines.length > 200) state.sseLines.shift();
