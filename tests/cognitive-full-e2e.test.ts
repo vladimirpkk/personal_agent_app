@@ -1,0 +1,300 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import type {
+  AcpBackend,
+  AcpSessionHandle,
+  AcpTurnInput,
+  AcpTurnResult,
+  SessionMcpEndpoint,
+  TurnInputEnvelope,
+} from "agent-framework-acp/kernel";
+import { buildAccessScope, parseTaskPolicyYaml } from "agent-framework-acp/presets/cognitive-memory";
+import { PersonalAgentApp } from "../src/app.js";
+
+class FullE2EMockAcp implements AcpBackend {
+  turns: AcpTurnInput[] = [];
+  endpoints = new Map<string, SessionMcpEndpoint>();
+  extractorReply = "{}";
+  workflowReply = "已修复并通过 E2E 测试，MR 链接：https://code.example.com/mr/888";
+  prepReply = "PRD 初审意见：1) 接口需加限流 2) 建议分阶段灰度";
+
+  async ensureSession(args: {
+    session: { sessionKey: string; agent: string };
+    sessionUuid: string;
+    mcpEndpoint: SessionMcpEndpoint;
+  }): Promise<AcpSessionHandle> {
+    this.endpoints.set(args.session.sessionKey, args.mcpEndpoint);
+    return {
+      workerId: args.session.agent,
+      sessionKey: args.session.sessionKey,
+      sessionUuid: args.sessionUuid,
+      acpSessionId: `acp_${args.sessionUuid.slice(0, 8)}`,
+      resumed: false,
+      rebuilt: false,
+    };
+  }
+
+  async runTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
+    this.turns.push(input);
+    const meta = input.session.metadata ?? {};
+    if (input.session.agent === "codex-extractor") {
+      return { stopReason: "end_turn", assistantText: this.extractorReply, cancelled: false };
+    }
+    if (meta.strategy === "agent_prep") {
+      return { stopReason: "end_turn", assistantText: this.prepReply, cancelled: false };
+    }
+    if (meta.strategy === "agent_workflow") {
+      return { stopReason: "end_turn", assistantText: this.workflowReply, cancelled: false };
+    }
+    return { stopReason: "end_turn", assistantText: "normal reply", cancelled: false };
+  }
+
+  async shutdown(): Promise<void> {}
+}
+
+test("Stage 2B + 3A/3B/3D Full E2E: Hot Context, 5 Read-Only MCPs, Chat Observer, Draft Diff, 3 Task Scenarios & Module 7 UI", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-full-e2e-"));
+  const acp = new FullE2EMockAcp();
+
+  const taskPolicy = parseTaskPolicyYaml(`
+defaultStrategyChain: [ask_owner, human_only]
+rules:
+  - name: prd_prep
+    match:
+      categories: [prd_review]
+    strategyChain: [agent_prep, human_only]
+  - name: knowledge_bug_auto
+    match:
+      categories: [knowledge_bug]
+      priorities: [p0, p1]
+    strategyChain: [agent_workflow, agent_prep, human_only]
+`);
+
+  const app = new PersonalAgentApp({
+    dbPath: ":memory:",
+    acpBackend: acp,
+    gatewayMode: "local-dev",
+    interactiveWindowMs: 20,
+    observationDebounceMs: 30,
+    policy: {
+      ownerIds: ["ou_owner"],
+      modeDefaults: {
+        interactive: {
+          agent: "codex",
+          profile: "collab_ro",
+          stealth: false,
+          requireReply: true,
+          ports: ["direct_reply"],
+          memoryScopes: ["shared"],
+        },
+        observation: {
+          agent: "codex",
+          profile: "observer_ro",
+          stealth: true,
+          requireReply: false,
+          ports: ["submit_draft", "silent"],
+          memoryScopes: ["shared"],
+        },
+      },
+      rules: [
+        {
+          name: "rd_group_mention",
+          who: ["*"],
+          where: ["oc_rd"],
+          trigger: "mention",
+          mode: "interactive",
+          agent: "codex",
+          profile: "collab_ro",
+          ports: ["direct_reply"],
+          memoryScopes: ["shared"],
+        },
+      ],
+    },
+    cognitive: {
+      wikiDir: path.join(tmpDir, "wiki"),
+      extractorWorkerId: "codex-extractor",
+      taskWorkerId: "codex",
+      taskPolicy,
+      watchChatIds: ["oc_rd"],
+      chatIngestDebounceMs: 25,
+    },
+  });
+
+  try {
+    const { consoleUrl } = await app.start();
+    const gw = app.localDevGateway!;
+    const ownerScope = buildAccessScope({ audience: "owner_dm", chatId: "oc_rd" });
+
+    // Seed 4-Ring data: 1 private secret + 1 team preference + 1 team fact + 1 Wiki page
+    app.memories.add({
+      kind: "fact",
+      subject: "绩效",
+      content: "老王年终绩效 S 级绝密信息",
+      ring: "owner_private",
+      sourceRef: "manual:hr",
+    });
+    app.memories.add({
+      kind: "preference",
+      content: "研发群回复先给根因结论再贴链接",
+      ring: "team_shared",
+      verification: "owner_verified",
+      sourceRef: "manual:owner",
+    });
+    app.wikiVault!.writeManualPage({
+      slug: "systems/retrieval",
+      markdown: "---\ntitle: 检索系统\nring: team_shared\n---\n\n## 负责人\n检索负责人张三，网关负责人李四。",
+      store: app.wiki,
+    });
+
+    // ---- 1. Stage 3A: Mode A Hot Context + 5 Read-Only MCP tools mounted & Ring-enforced ----
+    await gw.injectInbound({
+      chatId: "oc_rd",
+      chatType: "group",
+      senderId: "ou_colleague",
+      senderName: "同事甲",
+      atMe: true,
+      content: "帮我看下检索问题",
+    });
+    await waitFor(() => acp.turns.some((t) => t.session.metadata?.chatId === "oc_rd"));
+
+    const rdTurn = acp.turns.find((t) => t.session.metadata?.chatId === "oc_rd")!;
+    const envPrompt = rdTurn.prompt as TurnInputEnvelope;
+    const ctxItem = envPrompt.items.find((i) => i.relation === "context_provider:cognitive-context");
+    assert.ok(ctxItem, "Expected Mode A hot context injected");
+    assert.equal(ctxItem.instructionScope, "context_only");
+    assert.match(ctxItem.text, /先给根因结论/);
+    assert.doesNotMatch(ctxItem.text, /年终绩效 S 级/);
+
+    // Verify all 5 read-only cognitive MCP tools are mounted on the session!
+    const ep = acp.endpoints.get(rdTurn.session.sessionKey)!;
+    const toolNames = ep.tools.map((t) => t.name);
+    for (const expected of [
+      "cog_recall",
+      "cog_wiki_list",
+      "cog_wiki_read",
+      "cog_evidence_get",
+      "cog_tasks_list",
+    ]) {
+      assert.ok(toolNames.includes(expected), `Missing read-only MCP tool: ${expected}`);
+    }
+
+    // ---- 2. Stage 3B Scenario 1: Triage Bug -> agent_workflow -> thread LGTM -> Inbox Merge -> Done ----
+    const triage1 = await fetch(`${consoleUrl}/api/cognitive/tasks/triage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        exit: "create_and_run",
+        title: "修复知识检索漏图 Bug",
+        detail: "LogID=abc123 已复现，单测可验证",
+        category: "knowledge_bug",
+        priority: "p1",
+        chatId: "oc_rd",
+        threadRef: "oc_rd:root_bug_1",
+        sourceRef: "msg:oc_rd:bug1",
+        ring: "chat_local:oc_rd",
+      }),
+    });
+    assert.equal(triage1.status, 200);
+    const { task: bugTask } = (await triage1.json()) as { task: { id: string; status: string; artifacts: Record<string, unknown> } };
+    assert.equal(bugTask.status, "waiting_external");
+    assert.equal(bugTask.artifacts.mrUrl, "https://code.example.com/mr/888");
+
+    // Reviewer replies "LGTM，可以合了" directly in original thread -> wakes task immediately -> merge_ready Inbox!
+    await gw.injectInbound({
+      chatId: "oc_rd",
+      chatType: "group",
+      anchor: "root_bug_1",
+      senderId: "ou_reviewer",
+      senderName: "张三",
+      content: "看了 MR，LGTM 可以合了",
+    });
+    const mergeInbox = app.inbox
+      .list({ status: "pending", parentTaskId: bugTask.id }, ownerScope)
+      .find((i) => i.kind === "merge_ready");
+    assert.ok(mergeInbox, "Expected merge_ready Inbox card after thread LGTM");
+
+    // Owner clicks "已完成 Merge" on mobile card -> closes Task & runs FeedbackIngestor.recordTaskOutcome!
+    acp.extractorReply = JSON.stringify({
+      memories: [{ kind: "fact", subject: "检索漏图", content: "检索漏图根因是图片片段被截断，已在 MR 888 修复" }],
+    });
+    await app.ownerBot.handleRawCardCallback({
+      action: { value: { kind: "inbox.resolve", inboxId: mergeInbox.id, chosenOptionId: "merged" } },
+    });
+    assert.equal(app.tasks.get(bugTask.id, ownerScope)?.status, "done");
+
+    // ---- 3. Stage 3B Scenario 2: Redirect non-knowledge issue -> triaged_ignored, 0 tasks ----
+    const triage2 = await fetch(`${consoleUrl}/api/cognitive/tasks/triage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        exit: "redirect_no_todo",
+        sourceRef: "msg:oc_rd:gw_err_2",
+        redirectedTo: "李四",
+        reason: "gateway_timeout_not_knowledge",
+      }),
+    });
+    assert.equal(triage2.status, 200);
+    assert.equal(app.tasks.isSourceIgnored("msg:oc_rd:gw_err_2"), true);
+
+    // ---- 4. Stage 3B Non-R&D Scenario: PRD review -> agent_prep -> handoff to human_only on SAME task ----
+    const triage3 = await fetch(`${consoleUrl}/api/cognitive/tasks/triage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        exit: "create_and_run",
+        title: "评审搜索改版 PRD",
+        detail: "产品已附完整文档，请给技术评审意见",
+        category: "prd_review",
+        priority: "p1",
+        chatId: "oc_rd",
+        ring: "chat_local:oc_rd",
+      }),
+    });
+    assert.equal(triage3.status, 200);
+    const { task: prdTask } = (await triage3.json()) as { task: { id: string; executor: string; artifacts: Record<string, unknown> } };
+    assert.equal(prdTask.executor, "human");
+    assert.match(String(prdTask.artifacts.prepDraft ?? ""), /接口需加限流/);
+
+    // ---- 5. Stage 2B: Passive Chat Observer & Draft Edit Diff Learning ----
+    acp.extractorReply = JSON.stringify({
+      memories: [{ kind: "preference", content: "群里回复要简洁，不要写客套开场白" }],
+    });
+    const diffRes = await app.feedbackIngestor.recordDraftEditDiff({
+      draftId: "dr_1",
+      chatId: "oc_rd",
+      originalText: "您好，非常感谢您的反馈，我这边已经仔细查看了这个问题...",
+      finalText: "已查到原因，是缓存过期，10分钟内修复。",
+    });
+    assert.equal(diffRes?.inboxCreated.length, 1);
+
+    // Flush passive chat stream observer cleanly
+    await app.chatStreamObserver.flushAll();
+
+    // ---- 6. Stage 3D: Console Module 7 HTML & JS served cleanly ----
+    const htmlResp = await fetch(`${consoleUrl}/`);
+    assert.equal(htmlResp.status, 200);
+    const html = await htmlResp.text();
+    assert.match(html, /id="tab-cognitive"/);
+    assert.match(html, /4 环 Recall 沙箱模拟器/);
+
+    const retAudit = await fetch(`${consoleUrl}/api/audit/retrievals?limit=20`);
+    assert.equal(retAudit.status, 200);
+    const { retrievals } = (await retAudit.json()) as { retrievals: unknown[] };
+    assert.ok(retrievals.length >= 1, "Expected retrieval funnel audit records");
+  } finally {
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (fn()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error("Timed out waiting for condition");
+}

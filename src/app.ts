@@ -26,6 +26,7 @@ import {
 } from "agent-framework-acp/presets/chat-proxy";
 import {
   AcpTextCompleter,
+  CognitiveContextCompiler,
   GitWikiVault,
   HeuristicDecisionEngine,
   InboxStore,
@@ -39,15 +40,30 @@ import {
   WikiStore,
   buildAccessScope,
   createCognitiveAdminRoutes,
+  parseTaskPolicyYaml,
   type DecisionEngine,
   type IngestionPolicyConfig,
   type SourceFetcher,
+  type TaskExecutionStrategy,
+  type TaskPolicyConfig,
 } from "agent-framework-acp/presets/cognitive-memory";
 import { CapabilitiesInventory } from "./console/capabilities.js";
 import { ConsoleWebServer } from "./console/static-routes.js";
+import {
+  buildReadOnlyCognitiveMcpTools,
+  resolveAccessScopeFromPrincipal,
+} from "./consumption/cognitive-mcp-tools.js";
+import {
+  createAgentPrepStrategy,
+  createAgentWorkflowStrategy,
+  triageWorkItem,
+  type TriageDecisionInput,
+} from "./consumption/task-strategies.js";
 import { HttpWsGatewayClient, type HttpWsGatewayClientOptions } from "./gateways/http-ws-gateway.js";
 import { LocalDevGateway } from "./gateways/local-dev-gateway.js";
+import { ChatStreamIngestionObserver } from "./ingestion/chat-stream-observer.js";
 import { FeishuDocFetcher, FeishuMinuteFetcher } from "./ingestion/feishu-fetchers.js";
+import { FeedbackIngestor } from "./ingestion/feedback-ingestor.js";
 import { createOwnerCognitiveCommandInterceptor } from "./ingestion/owner-command-interceptor.js";
 import { OwnerBotAdapter, type OwnerBotConfig } from "./owner-bot/owner-bot-adapter.js";
 
@@ -63,6 +79,13 @@ export interface CognitiveAppConfig {
   extractorWorkerId?: string;
   /** Isolated empty working directory for extractor worker. */
   extractorCwd?: string;
+  /** Default worker id used by autonomous task strategies (`agent_prep` / `agent_workflow`). Defaults to `"codex"`. */
+  taskWorkerId?: string;
+  /** Path to optional declarative `todo-policy.yaml` file (or pass `taskPolicy` directly). */
+  todoPolicyFile?: string;
+  taskPolicy?: TaskPolicyConfig;
+  /** Extra pluggable TaskExecutionStrategy implementations. */
+  extraTaskStrategies?: TaskExecutionStrategy[];
   /** Shell command templates for Feishu doc & minute fetchers (receive `TARGET_URL` & `TARGET_TOKEN`). */
   feishuDocFetchCmd?: string;
   feishuMinuteFetchCmd?: string;
@@ -71,6 +94,12 @@ export interface CognitiveAppConfig {
   extraFetchers?: SourceFetcher[];
   /** Optional overrides for ingestion policy. */
   ingestionPolicy?: Partial<IngestionPolicyConfig>;
+  /** Explicit allowlist of chatIds for passive background observation (Stage 2B). */
+  watchChatIds?: string[];
+  /** Batch debounce window in ms for passive chat ingestion (default 20_000). */
+  chatIngestDebounceMs?: number;
+  /** Enable Mode A hot context injection & 5 read-only cognitive MCP tools. Default true. */
+  enableConsumption?: boolean;
 }
 
 export interface PersonalAgentAppOptions {
@@ -130,7 +159,10 @@ export class PersonalAgentApp {
   readonly inbox: InboxStore;
   readonly taskRunner: TaskRunner;
   readonly decisionEngine: DecisionEngine;
+  readonly contextCompiler: CognitiveContextCompiler;
   readonly ingestion: IngestionPipeline;
+  readonly feedbackIngestor: FeedbackIngestor;
+  readonly chatStreamObserver: ChatStreamIngestionObserver;
   readonly capabilities: CapabilitiesInventory;
   readonly adminServer: AdminHttpServer;
   readonly consoleServer?: ConsoleWebServer;
@@ -152,18 +184,10 @@ export class PersonalAgentApp {
       observability: this.observability,
     });
 
-    this.resolvedWorkers = this.loadWorkersConfig(opts);
-    const acp = this.resolveAcpBackend(opts, this.resolvedWorkers);
-    this.runtime = new SessionRuntime({
-      acp,
-      store: this.store,
-      observability: this.observability,
-      lanes: { interactive: 4, observe: 2, schedule: 2, ingest: 1 },
-    });
-
-    // ---- 4-Block Cognitive Infrastructure + Generic Production Pipeline ----
+    // ---- 4-Block Cognitive Infrastructure (initialized before SessionRuntime for ContextProvider) ----
     const db = this.store.getDatabase();
     const cogCfg = opts.cognitive ?? {};
+    const consumptionEnabled = cogCfg.enableConsumption !== false;
     this.wiki = new WikiStore(db);
     if (cogCfg.wikiDir) {
       this.wikiVault = new GitWikiVault({ rootDir: cogCfg.wikiDir });
@@ -182,9 +206,52 @@ export class PersonalAgentApp {
           })
         : new HeuristicDecisionEngine());
 
+    this.contextCompiler = new CognitiveContextCompiler({
+      wiki: this.wiki,
+      memories: this.memories,
+      tasks: this.tasks,
+      inbox: this.inbox,
+    });
+
+    this.resolvedWorkers = this.loadWorkersConfig(opts);
+    const acp = this.resolveAcpBackend(opts, this.resolvedWorkers);
+    this.runtime = new SessionRuntime({
+      acp,
+      store: this.store,
+      observability: this.observability,
+      lanes: { interactive: 4, observe: 2, schedule: 2, ingest: 1, autonomous: 1 },
+      contextProviders: consumptionEnabled
+        ? [
+            this.contextCompiler.asContextProvider((req) => {
+              const meta = req.session.metadata ?? {};
+              if (meta.ephemeralIngest) return null;
+              const chatId = typeof meta.chatId === "string" ? meta.chatId : undefined;
+              if (!chatId) return null;
+              const scope = resolveAccessScopeFromPrincipal(
+                {
+                  isSelfChat: Boolean(meta.isSelfChat),
+                  isExternalChat: Boolean(meta.isExternalChat),
+                  isOwner: Boolean(meta.isOwner),
+                  actorId: typeof meta.actorId === "string" ? meta.actorId : "unknown",
+                },
+                chatId
+              );
+              return { scope, chatId };
+            }),
+          ]
+        : [],
+    });
+
+    const resolvedTaskPolicy: TaskPolicyConfig | undefined =
+      cogCfg.taskPolicy ??
+      (cogCfg.todoPolicyFile && fs.existsSync(cogCfg.todoPolicyFile)
+        ? parseTaskPolicyYaml(fs.readFileSync(cogCfg.todoPolicyFile, "utf8"))
+        : undefined);
+
     this.taskRunner = new TaskRunner({
       tasks: this.tasks,
       inbox: this.inbox,
+      policy: resolvedTaskPolicy,
       decisionEngine: this.decisionEngine,
     });
 
@@ -232,6 +299,36 @@ export class PersonalAgentApp {
       auditStore: this.runtime.audit,
     });
 
+    this.feedbackIngestor = new FeedbackIngestor({
+      ingestion: this.ingestion,
+      onInboxItemsCreated: async (inboxIds) => {
+        await this.notifyNewInboxItems(inboxIds);
+      },
+    });
+
+    // Register pluggable Consumption B Task Execution Strategies (generic prep + autonomous workflow)
+    const taskWorkerId = cogCfg.taskWorkerId ?? "codex";
+    this.taskRunner.registerStrategy(
+      createAgentPrepStrategy({
+        runtime: this.runtime,
+        workerId: taskWorkerId,
+        lane: "autonomous",
+      })
+    );
+    this.taskRunner.registerStrategy(
+      createAgentWorkflowStrategy({
+        runtime: this.runtime,
+        workerId: taskWorkerId,
+        lane: "autonomous",
+        onTaskCompleted: async (task, summary) => {
+          await this.feedbackIngestor.recordTaskOutcome({ task, summary });
+        },
+      })
+    );
+    for (const s of cogCfg.extraTaskStrategies ?? []) {
+      this.taskRunner.registerStrategy(s);
+    }
+
     // Wire OwnerBot mobile Inbox card resolution directly into Block 4 InboxStore
     this.ownerBot.setInboxResolveHandler(async ({ inboxId, chosenOptionId, respondedBy }) => {
       const resolved = await this.inbox.resolve(inboxId, { chosenOptionId, respondedBy });
@@ -255,6 +352,18 @@ export class PersonalAgentApp {
       this.gateway = this.localDevGateway;
     }
 
+    this.chatStreamObserver = new ChatStreamIngestionObserver({
+      policy: this.policy,
+      tasks: this.tasks,
+      taskRunner: this.taskRunner,
+      ingestion: this.ingestion,
+      watchChatIds: cogCfg.watchChatIds,
+      batchDebounceMs: cogCfg.chatIngestDebounceMs,
+      onInboxItemsCreated: async (inboxIds) => {
+        await this.notifyNewInboxItems(inboxIds);
+      },
+    });
+
     this.orchestrator = new ChatProxyOrchestrator({
       runtime: this.runtime,
       gateway: this.gateway,
@@ -272,6 +381,30 @@ export class PersonalAgentApp {
           },
         }),
       ],
+      observers: [this.chatStreamObserver.asObserver()],
+      extraToolsProvider: consumptionEnabled
+        ? (_grant, turnCtx) => {
+            if (!turnCtx) return [];
+            const scope = resolveAccessScopeFromPrincipal(turnCtx.principal, turnCtx.chatId);
+            return buildReadOnlyCognitiveMcpTools({
+              wiki: this.wiki,
+              memories: this.memories,
+              tasks: this.tasks,
+              decisionEngine: this.decisionEngine,
+              auditStore: this.runtime.audit,
+              scope,
+            });
+          }
+        : undefined,
+      onDraftSent: async ({ draft, originalText, finalText, edited }) => {
+        if (!edited) return;
+        await this.feedbackIngestor.recordDraftEditDiff({
+          draftId: draft.draftId,
+          chatId: draft.chatId,
+          originalText,
+          finalText,
+        });
+      },
       coalescerConfig: {
         interactiveWindowMs: opts.interactiveWindowMs ?? 250,
         observationDebounceMs: opts.observationDebounceMs ?? 15_000,
@@ -299,6 +432,32 @@ export class PersonalAgentApp {
         decisionEngine: this.decisionEngine,
         auditStore: this.runtime.audit,
       }),
+      async (ctx) => {
+        if (ctx.method === "POST" && ctx.pathname === "/api/cognitive/tasks/run-next") {
+          const ran = await this.taskRunner.runNextQueued();
+          const newInboxIds = ran
+            .map((t) => (typeof t.artifacts.pendingInboxId === "string" ? t.artifacts.pendingInboxId : ""))
+            .filter(Boolean);
+          if (newInboxIds.length > 0) await this.notifyNewInboxItems(newInboxIds);
+          ctx.sendJson(200, { tasks: ran });
+          return true;
+        }
+        if (ctx.method === "POST" && ctx.pathname === "/api/cognitive/tasks/triage") {
+          const body = (await ctx.readJson()) as unknown as TriageDecisionInput;
+          const res = await triageWorkItem(
+            {
+              tasks: this.tasks,
+              inbox: this.inbox,
+              taskRunner: this.taskRunner,
+              onInboxCreated: (ids) => this.notifyNewInboxItems(ids),
+            },
+            body
+          );
+          ctx.sendJson(200, res);
+          return true;
+        }
+        return false;
+      },
       ...this.capabilities.createAdminRoutes(),
       ...this.ownerBot.createAdminRoutes(),
       ...(this.localDevGateway ? this.localDevGateway.createAdminRoutes() : []),
@@ -426,6 +585,7 @@ export class PersonalAgentApp {
     if (!this.started) return;
     this.started = false;
     this.policyReloader?.stop();
+    this.chatStreamObserver.stop();
     await this.ownerBot.stop();
     await this.orchestrator.stop();
     await this.consoleServer?.stop();

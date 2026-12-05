@@ -1,0 +1,27 @@
+# Declarative Work Task Execution Policy (Strategy Pattern + Fallback Chains)
+# Copy to config/todo-policy.yaml to customize without modifying code.
+
+defaultStrategyChain:
+  - ask_owner
+  - human_only
+
+rules:
+  # Hard red line: sensitive/HR/approval items NEVER run autonomously
+  - name: human_only_sensitive
+    match:
+      categories: [hr, approval, performance, budget]
+    lockHuman: true
+    strategyChain: [human_only]
+
+  # Non-R&D example: PRD review -> Agent drafts risk/review summary, then hands off to human
+  - name: prd_review_prep
+    match:
+      categories: [prd_review, doc_review]
+    strategyChain: [agent_prep, human_only]
+
+  # R&D example: Knowledge retrieval bugfix -> Agent workflow (worktree -> test -> MR -> CR -> Owner merge)
+  - name: knowledge_bug_autonomous
+    match:
+      categories: [knowledge_bug, bugfix]
+      priorities: [p0, p1]
+    strategyChain: [agent_workflow, agent_prep, human_only]

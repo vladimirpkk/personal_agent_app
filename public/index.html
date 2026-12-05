@@ -66,6 +66,10 @@
             <button class="nav-item" data-tab="capabilities">
               <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2.2 13.5 5.2 8 8.2 2.5 5.2z"/><path d="M2.5 8.2 8 11.2 13.5 8.2"/><path d="M2.5 11.2 8 14.2 13.5 11.2"/></svg>Skills &amp; MCP 资产</span>
             </button>
+            <button class="nav-item" data-tab="cognitive">
+              <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="6" r="3.5"/><path d="M3 13.5c.8-2.4 2.7-3.5 5-3.5s4.2 1.1 5 3.5"/></svg>认知与待办</span>
+              <span id="badge-inbox" class="badge hidden">0</span>
+            </button>
             <button class="nav-item" data-tab="approvals">
               <span class="nav-label"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><path d="m5.7 8.1 1.6 1.6 3.2-3.4"/></svg>审批与求助</span>
               <span id="badge-approvals" class="badge hidden">0</span>
@@ -541,6 +545,118 @@
                 <button id="dev-refresh-btn" class="btn small">刷新</button>
               </div>
               <div id="dev-messages" class="stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 9: COGNITIVE STUDIO (4 CLEAN BLOCKS: WIKI / MEMORY / TASKS / INBOX) -->
+        <section id="tab-cognitive" class="tab-panel hidden">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">知识库 Wiki 页数</div>
+              <div id="cog-kpi-wiki" class="kpi-value">0</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">活跃记忆数</div>
+              <div id="cog-kpi-mem" class="kpi-value">0</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">进行中工作待办</div>
+              <div id="cog-kpi-tasks" class="kpi-value">0</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">待我拍板收件箱</div>
+              <div id="cog-kpi-inbox" class="kpi-value">0</div>
+            </div>
+          </div>
+
+          <div class="two-col mt">
+            <!-- Block 4: Persistent Human Inbox -->
+            <div class="card">
+              <div class="row between">
+                <h3>📥 介入收件箱（3 秒拍板，不混待办）</h3>
+                <button id="cog-refresh-btn" class="btn small">刷新全部</button>
+              </div>
+              <div id="cog-inbox-list" class="stack mt"></div>
+            </div>
+
+            <!-- Block 3: Clean Work Tasks -->
+            <div class="card">
+              <div class="row between">
+                <h3>📋 工作待办清单（仅真实需求/问题）</h3>
+                <button id="cog-run-next-btn" class="btn small primary">调度执行下一条</button>
+              </div>
+              <div class="row mt">
+                <input id="cog-new-task-title" placeholder="新增待办标题..." style="flex:1" />
+                <select id="cog-new-task-pri">
+                  <option value="p1">P1</option>
+                  <option value="p0">P0</option>
+                  <option value="p2" selected>P2</option>
+                  <option value="p3">P3</option>
+                </select>
+                <input id="cog-new-task-cat" placeholder="分类 (如 prd_review)" style="width:140px" />
+                <button id="cog-add-task-btn" class="btn small">添加</button>
+              </div>
+              <div id="cog-tasks-list" class="stack mt"></div>
+            </div>
+          </div>
+
+          <div class="two-col mt">
+            <!-- Block 2: Memory Notebook -->
+            <div class="card">
+              <div class="row between">
+                <h3>🧠 记忆本（fact / preference / person_note）</h3>
+                <select id="cog-mem-kind">
+                  <option value="">全部类型</option>
+                  <option value="fact">fact（事实/决议）</option>
+                  <option value="preference">preference（偏好/规则）</option>
+                  <option value="person_note">person_note（人物/负责人）</option>
+                </select>
+              </div>
+              <div class="row mt">
+                <input id="cog-cmd-input" placeholder="快捷指令：/remember --team ... 或 /rule ... 或 /ingest <路径/链接>" style="flex:1" />
+                <button id="cog-cmd-run-btn" class="btn small primary">执行</button>
+              </div>
+              <div id="cog-cmd-msg" class="muted small mt"></div>
+              <div id="cog-memories-list" class="stack mt"></div>
+            </div>
+
+            <!-- 4-Ring Recall Simulator & Funnel Audit -->
+            <div class="card">
+              <h3>🔍 4 环 Recall 沙箱模拟器 &amp; 召回漏斗</h3>
+              <div class="row mt">
+                <input id="cog-sim-query" placeholder="输入检索问题（验证 4 环隔离与精排打分）..." style="flex:1" />
+                <select id="cog-sim-audience">
+                  <option value="owner_dm">Ring 0+2+3 (Owner 私聊)</option>
+                  <option value="internal_group">Ring 1+2+3 (内部群)</option>
+                  <option value="external">Ring 3 (外部群)</option>
+                </select>
+                <input id="cog-sim-chat" placeholder="可选 chatId" style="width:120px" />
+                <button id="cog-sim-btn" class="btn small primary">模拟召回</button>
+              </div>
+              <pre id="cog-sim-output" class="code-box mt" style="max-height:260px;overflow:auto;">点击「模拟召回」查看不同安全环的命中与淘汰漏斗...</pre>
+              <h4 class="mt">最近召回漏斗审计（audit_retrievals）</h4>
+              <div id="cog-retrievals-list" class="stack mt"></div>
+            </div>
+          </div>
+
+          <!-- Block 1: Wiki Knowledge Vault -->
+          <div class="card mt">
+            <div class="row between">
+              <h3>📚 知识库 Wiki（Git Markdown · 支持 human_locked 手改保护）</h3>
+              <span id="cog-wiki-msg" class="muted small"></span>
+            </div>
+            <div class="two-col mt">
+              <div>
+                <div id="cog-wiki-list" class="stack"></div>
+              </div>
+              <div>
+                <div class="row">
+                  <input id="cog-wiki-slug" placeholder="页面 slug，如 topics/guide" style="flex:1" />
+                  <button id="cog-wiki-save-btn" class="btn small primary">保存并重建索引</button>
+                </div>
+                <textarea id="cog-wiki-editor" rows="10" class="mt" style="width:100%;font-family:monospace;" placeholder="选择左侧页面或输入新 slug 编写 Markdown（YAML frontmatter 支持 ring / human_locked: true）"></textarea>
+              </div>
             </div>
           </div>
         </section>

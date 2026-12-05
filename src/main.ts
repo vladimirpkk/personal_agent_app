@@ -40,9 +40,15 @@ async function main(): Promise<void> {
       decisionModel: process.env.OPENAI_DECISION_MODEL?.trim() || "gpt-6-luna",
       extractorWorkerId: process.env.EXTRACTOR_WORKER_ID?.trim() || "codex-extractor",
       extractorCwd: path.join(dataDir, "workers", "extractor-empty-cwd"),
+      taskWorkerId: process.env.TASK_WORKER_ID?.trim() || "codex",
+      todoPolicyFile: process.env.TODO_POLICY_FILE ?? resolveDefaultConfigPath("todo-policy.yaml"),
       feishuDocFetchCmd: process.env.FEISHU_DOC_FETCH_CMD?.trim() || undefined,
       feishuMinuteFetchCmd: process.env.FEISHU_MINUTE_FETCH_CMD?.trim() || undefined,
       feishuExtraHosts: (process.env.FEISHU_EXTRA_HOSTS ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+      watchChatIds: (process.env.INGEST_WATCH_CHAT_IDS ?? "")
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),

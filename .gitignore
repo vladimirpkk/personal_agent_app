@@ -9,6 +9,7 @@ data/
 .env.*
 config/policy.yaml
 config/workers.yaml
+config/todo-policy.yaml
 .venv/
 __pycache__/
 *.pyc

@@ -5,6 +5,7 @@
     sessions: ["对话回放 & 会话", "查看持久化会话完整多轮对话、工具调用入参出参与历史挂载"],
     actions: ["敏感操作台账", "审计对外发消息、转发、查通讯录、高危权限审批与策略变更"],
     capabilities: ["Skills & MCP 资产", "实时盘点 Workers、独立 HOME Skills 与内外置 MCP 权限与调用统计"],
+    cognitive: ["认知与待办", "4 块极简积木：知识库 Wiki · 记忆本 · 干净工作待办 · 介入收件箱与 4 环召回模拟器"],
     approvals: ["审批与求助", "ask_human 人工介入 · PermissionBroker · 草稿箱审批"],
     policy: ["规则演练 & 热更新", "干跑验证规则命中并安全热更新策略配置"],
     sandbox: ["消息联调沙盒", "仅 local-dev 模式可见：模拟群聊/私聊/OwnerYield 触发完整链路"],
@@ -761,6 +762,7 @@
       else if (activeTab === "sessions") await refreshSessions();
       else if (activeTab === "actions") await refreshActions();
       else if (activeTab === "capabilities") await refreshCapabilities(false);
+      else if (activeTab === "cognitive") await refreshCognitive();
       else if (activeTab === "approvals") await refreshApprovals();
       else if (activeTab === "policy") await refreshPolicy();
       else if (activeTab === "sandbox") await refreshSandbox();
@@ -999,6 +1001,284 @@
   });
 
   $("dev-refresh-btn").addEventListener("click", () => void refreshSandbox());
+
+  // -------------------- Module 7: Cognitive 4-Block Studio --------------------
+
+  async function refreshCognitive() {
+    const kind = $("cog-mem-kind")?.value || "";
+    const [statsRes, inboxRes, tasksRes, memRes, wikiRes, retRes] = await Promise.all([
+      api("/api/cognitive/stats"),
+      api("/api/cognitive/inbox?status=pending&limit=50"),
+      api("/api/cognitive/tasks?limit=80"),
+      api(`/api/cognitive/memories?limit=80${kind ? `&kind=${encodeURIComponent(kind)}` : ""}`),
+      api("/api/cognitive/wiki"),
+      api("/api/audit/retrievals?limit=10"),
+    ]);
+
+    const s = statsRes.stats || {};
+    $("cog-kpi-wiki").textContent = String(s.wiki?.pages ?? 0);
+    $("cog-kpi-mem").textContent = String(s.memoriesByStatus?.active ?? 0);
+    const activeTasks =
+      (s.tasksByStatus?.open ?? 0) +
+      (s.tasksByStatus?.in_progress ?? 0) +
+      (s.tasksByStatus?.waiting_external ?? 0) +
+      (s.tasksByStatus?.waiting_inbox ?? 0);
+    $("cog-kpi-tasks").textContent = String(activeTasks);
+    const pendingInboxCount = s.inboxByStatus?.pending ?? 0;
+    $("cog-kpi-inbox").textContent = String(pendingInboxCount);
+    const badge = $("badge-inbox");
+    if (badge) {
+      badge.textContent = String(pendingInboxCount);
+      badge.classList.toggle("hidden", pendingInboxCount === 0);
+    }
+
+    // Inbox list
+    const inboxItems = inboxRes.items || [];
+    $("cog-inbox-list").innerHTML = inboxItems.length
+      ? inboxItems
+          .map(
+            (it) => `
+            <div class="item-box">
+              <div class="row between">
+                <strong>${esc(it.title)}</strong>
+                <span class="tag warn">${esc(it.kind)}</span>
+              </div>
+              <div class="small mt" style="white-space:pre-wrap">${esc(it.summary)}</div>
+              <div class="row mt">
+                ${(it.options && it.options.length ? it.options : [{ id: "approve", label: "确认" }, { id: "dismiss", label: "忽略" }])
+                  .map(
+                    (o, idx) =>
+                      `<button class="btn small ${idx === 0 ? "primary" : ""}" data-inbox-resolve="${esc(it.id)}" data-opt="${esc(o.id)}">${esc(o.label)}</button>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          )
+          .join("")
+      : `<div class="muted small">收件箱已清空 🎉</div>`;
+
+    document.querySelectorAll("[data-inbox-resolve]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api(`/api/cognitive/inbox/${encodeURIComponent(btn.dataset.inboxResolve)}/resolve`, {
+          method: "POST",
+          body: JSON.stringify({ chosenOptionId: btn.dataset.opt, respondedBy: "console" }),
+        });
+        await refreshCognitive();
+      });
+    });
+
+    // Tasks list
+    const tasks = tasksRes.tasks || [];
+    $("cog-tasks-list").innerHTML = tasks.length
+      ? tasks
+          .map(
+            (t) => `
+            <div class="item-box">
+              <div class="row between">
+                <strong>[${esc(t.priority.toUpperCase())}] ${esc(t.title)}</strong>
+                <div class="row">
+                  <span class="tag info">${esc(t.executor)}</span>
+                  ${outcomeTag(t.status)}
+                </div>
+              </div>
+              <div class="small muted mt">分类: ${esc(t.category)} · 策略: ${esc(t.strategy || "未路由")} · 环: ${esc(t.ring)}</div>
+              ${t.status !== "done" && t.status !== "cancelled" ? `
+              <div class="row mt">
+                <button class="btn small primary" data-task-run="${esc(t.id)}">执行/路由</button>
+                <button class="btn small" data-task-done="${esc(t.id)}">标为完成</button>
+                <button class="btn small" data-task-cancel="${esc(t.id)}">取消</button>
+              </div>` : ""}
+            </div>`
+          )
+          .join("")
+      : `<div class="muted small">暂无工作待办</div>`;
+
+    document.querySelectorAll("[data-task-run]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api(`/api/cognitive/tasks/${encodeURIComponent(btn.dataset.taskRun)}/run`, {
+          method: "POST",
+          body: "{}",
+        });
+        await refreshCognitive();
+      });
+    });
+    document.querySelectorAll("[data-task-done]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api(`/api/cognitive/tasks/${encodeURIComponent(btn.dataset.taskDone)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ status: "done", closeReason: "console_done" }),
+        });
+        await refreshCognitive();
+      });
+    });
+    document.querySelectorAll("[data-task-cancel]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api(`/api/cognitive/tasks/${encodeURIComponent(btn.dataset.taskCancel)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ status: "cancelled", closeReason: "console_cancelled" }),
+        });
+        await refreshCognitive();
+      });
+    });
+
+    // Memories list
+    const mems = memRes.memories || [];
+    $("cog-memories-list").innerHTML = mems.length
+      ? mems
+          .map(
+            (m) => `
+            <div class="item-box">
+              <div class="row between">
+                <strong>${esc(m.subject || m.kind)}</strong>
+                <div class="row">
+                  <span class="tag info">${esc(m.kind)}</span>
+                  <span class="tag muted">${esc(m.ring)}</span>
+                  ${outcomeTag(m.status)}
+                </div>
+              </div>
+              <div class="mt">${esc(m.content)}</div>
+              <div class="small muted mt">来源: ${esc(m.sourceRef)} · ${fmtTime(m.updatedAtMs)}</div>
+              ${m.status === "active" ? `
+              <div class="row mt">
+                <button class="btn small" data-mem-retract="${esc(m.id)}">撤回/遗忘</button>
+                ${m.ring !== "team_shared" ? `<button class="btn small" data-mem-promote="${esc(m.id)}">升至 team_shared</button>` : ""}
+              </div>` : ""}
+            </div>`
+          )
+          .join("")
+      : `<div class="muted small">暂无记忆</div>`;
+
+    document.querySelectorAll("[data-mem-retract]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api(`/api/cognitive/memories/${encodeURIComponent(btn.dataset.memRetract)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ status: "retracted" }),
+        });
+        await refreshCognitive();
+      });
+    });
+    document.querySelectorAll("[data-mem-promote]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api(`/api/cognitive/memories/${encodeURIComponent(btn.dataset.memPromote)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ promoteRing: "team_shared", actorId: "console_owner" }),
+        });
+        await refreshCognitive();
+      });
+    });
+
+    // Wiki list
+    const pages = wikiRes.pages || [];
+    $("cog-wiki-list").innerHTML = pages.length
+      ? pages
+          .map(
+            (p) => `
+            <div class="item-box" style="cursor:pointer" data-wiki-open="${esc(p.slug)}">
+              <div class="row between">
+                <strong>${esc(p.title)}</strong>
+                <div class="row">
+                  ${p.humanLocked ? `<span class="tag warn">🔒 human_locked</span>` : ""}
+                  <span class="tag muted">${esc(p.ring)}</span>
+                </div>
+              </div>
+              <div class="small mono muted">${esc(p.slug)}</div>
+              <div class="small mt">${esc((p.summary || "").slice(0, 100))}</div>
+            </div>`
+          )
+          .join("")
+      : `<div class="muted small">暂无 Wiki 文档，可在右侧新建或用 /ingest 导入</div>`;
+
+    document.querySelectorAll("[data-wiki-open]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const slug = el.dataset.wikiOpen;
+        const data = await api(`/api/cognitive/wiki/${encodeURIComponent(slug)}`);
+        $("cog-wiki-slug").value = slug;
+        $("cog-wiki-editor").value = data.rawMarkdown || (data.sections || []).map((x) => `## ${x.heading}\n${x.content}`).join("\n\n");
+        $("cog-wiki-msg").textContent = `已加载 ${slug}`;
+      });
+    });
+
+    // Recent retrieval funnels
+    const rets = retRes.retrievals || [];
+    $("cog-retrievals-list").innerHTML = rets.length
+      ? rets
+          .map(
+            (r) => `
+            <div class="item-box small">
+              <div class="row between">
+                <strong>${esc(r.mode)} · ${esc(r.query || "(hot_context)")}</strong>
+                <span class="muted">${r.durationMs}ms · 选中 ${r.selectedIds.length}/${r.candidateCount}</span>
+              </div>
+              <div class="muted mono">rings=[${esc((r.allowedScopes || []).join(","))}]${r.fallbackUsed ? " · fallback" : ""}</div>
+            </div>`
+          )
+          .join("")
+      : `<div class="muted small">暂无召回记录</div>`;
+  }
+
+  $("cog-refresh-btn")?.addEventListener("click", () => void refreshCognitive());
+  $("cog-mem-kind")?.addEventListener("change", () => void refreshCognitive());
+  $("cog-run-next-btn")?.addEventListener("click", async () => {
+    await api("/api/cognitive/tasks/run-next", { method: "POST", body: "{}" });
+    await refreshCognitive();
+  });
+  $("cog-add-task-btn")?.addEventListener("click", async () => {
+    const title = $("cog-new-task-title").value.trim();
+    if (!title) return;
+    await api("/api/cognitive/tasks", {
+      method: "POST",
+      body: JSON.stringify({
+        title,
+        priority: $("cog-new-task-pri").value,
+        category: $("cog-new-task-cat").value.trim() || "general",
+        ring: "owner_private",
+      }),
+    });
+    $("cog-new-task-title").value = "";
+    await refreshCognitive();
+  });
+  $("cog-cmd-run-btn")?.addEventListener("click", async () => {
+    const text = $("cog-cmd-input").value.trim();
+    if (!text) return;
+    $("cog-cmd-msg").textContent = "执行中...";
+    try {
+      const res = await api("/api/cognitive/command", { method: "POST", body: JSON.stringify({ text }) });
+      $("cog-cmd-msg").textContent = `执行成功: ${JSON.stringify(res.report)}`;
+      $("cog-cmd-input").value = "";
+      await refreshCognitive();
+    } catch (err) {
+      $("cog-cmd-msg").textContent = `失败: ${err.message}`;
+    }
+  });
+  $("cog-sim-btn")?.addEventListener("click", async () => {
+    const query = $("cog-sim-query").value.trim();
+    if (!query) return;
+    const res = await api("/api/cognitive/recall/simulate", {
+      method: "POST",
+      body: JSON.stringify({
+        query,
+        audience: $("cog-sim-audience").value,
+        chatId: $("cog-sim-chat").value.trim() || undefined,
+      }),
+    });
+    $("cog-sim-output").textContent = JSON.stringify(
+      { allowedRings: res.scope?.allowedRings, items: res.items, dropped: res.funnel?.droppedIds },
+      null,
+      2
+    );
+    await refreshCognitive();
+  });
+  $("cog-wiki-save-btn")?.addEventListener("click", async () => {
+    const slug = $("cog-wiki-slug").value.trim();
+    const markdown = $("cog-wiki-editor").value;
+    if (!slug || !markdown.trim()) return;
+    const res = await api(`/api/cognitive/wiki/${encodeURIComponent(slug)}`, {
+      method: "PUT",
+      body: JSON.stringify({ markdown }),
+    });
+    $("cog-wiki-msg").textContent = `已保存 ${res.slug}（${res.sectionCount} 节${res.humanLocked ? " · human_locked" : ""}）`;
+    await refreshCognitive();
+  });
 
   // Boot
   connectSse();
