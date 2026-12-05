@@ -6,7 +6,9 @@ import type {
   OwnerNotification,
   OwnerNotifyPort,
 } from "agent-framework-acp/presets/chat-proxy";
+import type { InboxItem } from "agent-framework-acp/presets/cognitive-memory";
 import {
+  buildInboxReviewCard,
   buildOwnerBotCard,
   buildUpdatedStatusCard,
   parseCardCallbackToControlAction,
@@ -45,6 +47,11 @@ export class OwnerBotAdapter implements OwnerNotifyPort {
   private readonly records = new Map<string, RecordedOwnerNotification>();
   private readonly maxRecords = 200;
   private onControlAction?: (event: ControlActionEvent) => void | Promise<void>;
+  private onInboxResolve?: (args: {
+    inboxId: string;
+    chosenOptionId: string;
+    respondedBy: string;
+  }) => Promise<boolean> | boolean;
   private seq = 0;
 
   constructor(private readonly cfg: OwnerBotConfig = {}) {
@@ -61,6 +68,56 @@ export class OwnerBotAdapter implements OwnerNotifyPort {
 
   isFeishuEnabled(): boolean {
     return Boolean(this.larkClient && this.ownerOpenId);
+  }
+
+  setInboxResolveHandler(
+    handler: (args: {
+      inboxId: string;
+      chosenOptionId: string;
+      respondedBy: string;
+    }) => Promise<boolean> | boolean
+  ): void {
+    this.onInboxResolve = handler;
+  }
+
+  /** Sends a persistent Cognitive Inbox item card directly to Owner ONLY. */
+  async notifyInboxItem(item: InboxItem): Promise<{ cardMsgId?: string }> {
+    const id = `inbox_card_${randomUUID().slice(0, 10)}`;
+    let cardMsgId = `local_card_${id}`;
+
+    if (this.larkClient && this.ownerOpenId) {
+      const card = buildInboxReviewCard(item);
+      const resp = await this.larkClient.im.message.create({
+        params: { receive_id_type: "open_id" },
+        data: {
+          receive_id: this.ownerOpenId,
+          msg_type: "interactive",
+          content: JSON.stringify(card),
+        },
+      });
+      if (resp?.data?.message_id) {
+        cardMsgId = resp.data.message_id;
+      }
+    }
+
+    const now = Date.now();
+    this.records.set(cardMsgId, {
+      id,
+      cardMsgId,
+      notification: {
+        kind: "alert",
+        title: `📥 ${item.title}`,
+        body: item.summary || item.title,
+        traceId: item.id,
+      },
+      createdAtMs: now,
+      updatedAtMs: now,
+    });
+    if (this.records.size > this.maxRecords) {
+      const oldestKey = this.records.keys().next().value;
+      if (oldestKey) this.records.delete(oldestKey);
+    }
+    return { cardMsgId };
   }
 
   async start(onControlAction: (event: ControlActionEvent) => void | Promise<void>): Promise<void> {
@@ -108,6 +165,44 @@ export class OwnerBotAdapter implements OwnerNotifyPort {
           return {
             toast: { type: "success", content: "✅ 回调链路验证通过！" },
             card: { type: "raw", data: fallbackCard },
+          };
+        }
+
+        if (value.kind === "inbox.resolve" && typeof value.inboxId === "string") {
+          const inboxId = value.inboxId;
+          const chosenOptionId = String(value.chosenOptionId ?? "approve");
+          const optionLabel = String(value.optionLabel ?? chosenOptionId);
+          const operator = (data.operator as Record<string, unknown> | undefined) ?? {};
+          const respondedBy = String(operator.open_id ?? this.ownerOpenId ?? "owner");
+
+          let resolved = false;
+          if (this.onInboxResolve) {
+            try {
+              resolved = Boolean(
+                await this.onInboxResolve({ inboxId, chosenOptionId, respondedBy })
+              );
+            } catch (err) {
+              console.error("[owner-bot] inbox.resolve error:", err);
+            }
+          }
+
+          const statusText = resolved
+            ? `✅ 已处理：${optionLabel}`
+            : `ℹ️ 该收件箱条目已处理或不存在（${optionLabel}）`;
+          const rec = msgId ? this.records.get(msgId) : undefined;
+          const origNotif: OwnerNotification = rec?.notification ?? {
+            kind: "alert",
+            title: `📥 ${String(value.title ?? "收件箱处理")}`,
+            body: String(value.summary ?? ""),
+            traceId: inboxId,
+          };
+          if (rec) {
+            rec.statusText = statusText;
+            rec.updatedAtMs = Date.now();
+          }
+          return {
+            toast: { type: resolved ? "success" : "info", content: statusText },
+            card: { type: "raw", data: buildUpdatedStatusCard(origNotif, statusText) },
           };
         }
 
@@ -291,6 +386,17 @@ export class OwnerBotAdapter implements OwnerNotifyPort {
    * Simulates or dispatches a Feishu card callback directly (also used in tests).
    */
   async handleRawCardCallback(callbackData: Record<string, unknown>): Promise<boolean> {
+    const actionObj = ((callbackData.action ?? callbackData) as Record<string, unknown>) || {};
+    const value = ((actionObj.value ?? {}) as Record<string, unknown>) || {};
+    if (value.kind === "inbox.resolve" && typeof value.inboxId === "string" && this.onInboxResolve) {
+      return Boolean(
+        await this.onInboxResolve({
+          inboxId: value.inboxId,
+          chosenOptionId: String(value.chosenOptionId ?? "approve"),
+          respondedBy: "owner",
+        })
+      );
+    }
     const parsed = parseCardCallbackToControlAction(callbackData);
     if (!parsed) return false;
     await this.dispatchControlAction(parsed.action, parsed.payload);

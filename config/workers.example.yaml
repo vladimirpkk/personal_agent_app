@@ -16,3 +16,13 @@ workers:
     env:
       CODEX_HOME: "${CODEX_HOME_CLEAN}"
       NO_BROWSER: "1"
+
+  - id: codex-extractor
+    description: "Dedicated stateless Codex ACP worker for background cognitive signal extraction"
+    command: "${CODEX_ACP_BIN}"
+    args: []
+    cwd: "${EXTRACTOR_EMPTY_CWD}"
+    mcpTransport: stdio-shim
+    env:
+      CODEX_HOME: "${CODEX_HOME_CLEAN}"
+      NO_BROWSER: "1"

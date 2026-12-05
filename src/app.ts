@@ -24,11 +24,54 @@ import {
   type ChannelGatewayPort,
   type PolicyConfig,
 } from "agent-framework-acp/presets/chat-proxy";
+import {
+  AcpTextCompleter,
+  GitWikiVault,
+  HeuristicDecisionEngine,
+  InboxStore,
+  IngestionPipeline,
+  LlmSignalExtractor,
+  LocalMarkdownFetcher,
+  MemoryStore,
+  OpenAIDecisionsEngine,
+  TaskRunner,
+  TaskStore,
+  WikiStore,
+  buildAccessScope,
+  createCognitiveAdminRoutes,
+  type DecisionEngine,
+  type IngestionPolicyConfig,
+  type SourceFetcher,
+} from "agent-framework-acp/presets/cognitive-memory";
 import { CapabilitiesInventory } from "./console/capabilities.js";
 import { ConsoleWebServer } from "./console/static-routes.js";
 import { HttpWsGatewayClient, type HttpWsGatewayClientOptions } from "./gateways/http-ws-gateway.js";
 import { LocalDevGateway } from "./gateways/local-dev-gateway.js";
+import { FeishuDocFetcher, FeishuMinuteFetcher } from "./ingestion/feishu-fetchers.js";
+import { createOwnerCognitiveCommandInterceptor } from "./ingestion/owner-command-interceptor.js";
 import { OwnerBotAdapter, type OwnerBotConfig } from "./owner-bot/owner-bot-adapter.js";
+
+export interface CognitiveAppConfig {
+  /** Directory for Git Markdown Wiki vault (optional; omitted in `:memory:` tests unless supplied). */
+  wikiDir?: string;
+  /** OpenAI API key dedicated to `/v1/decisions` (`gpt-6-luna`). */
+  openAiApiKey?: string;
+  decisionModel?: string;
+  /** Optional override DecisionEngine (e.g. deterministic engine in tests). */
+  decisionEngine?: DecisionEngine;
+  /** Dedicated stateless ACP worker id for extraction (defaults to `"codex-extractor"` if configured in workers). */
+  extractorWorkerId?: string;
+  /** Isolated empty working directory for extractor worker. */
+  extractorCwd?: string;
+  /** Shell command templates for Feishu doc & minute fetchers (receive `TARGET_URL` & `TARGET_TOKEN`). */
+  feishuDocFetchCmd?: string;
+  feishuMinuteFetchCmd?: string;
+  feishuExtraHosts?: string[];
+  /** Extra custom SourceFetchers (e.g. tests or additional platforms). */
+  extraFetchers?: SourceFetcher[];
+  /** Optional overrides for ingestion policy. */
+  ingestionPolicy?: Partial<IngestionPolicyConfig>;
+}
 
 export interface PersonalAgentAppOptions {
   /** SQLite WAL path (defaults to `:memory:` when omitted in tests). */
@@ -56,6 +99,8 @@ export interface PersonalAgentAppOptions {
   observationDebounceMs?: number;
   /** Public directory for `agent-console` UI assets. */
   publicDir?: string;
+  /** Cognitive 4-block substrate & production ingestion options. */
+  cognitive?: CognitiveAppConfig;
 }
 
 /**
@@ -78,6 +123,14 @@ export class PersonalAgentApp {
   readonly localDevGateway?: LocalDevGateway;
   readonly httpWsGateway?: HttpWsGatewayClient;
   readonly orchestrator: ChatProxyOrchestrator;
+  readonly wiki: WikiStore;
+  readonly wikiVault?: GitWikiVault;
+  readonly memories: MemoryStore;
+  readonly tasks: TaskStore;
+  readonly inbox: InboxStore;
+  readonly taskRunner: TaskRunner;
+  readonly decisionEngine: DecisionEngine;
+  readonly ingestion: IngestionPipeline;
   readonly capabilities: CapabilitiesInventory;
   readonly adminServer: AdminHttpServer;
   readonly consoleServer?: ConsoleWebServer;
@@ -105,7 +158,84 @@ export class PersonalAgentApp {
       acp,
       store: this.store,
       observability: this.observability,
-      lanes: { interactive: 4, observe: 2, schedule: 2 },
+      lanes: { interactive: 4, observe: 2, schedule: 2, ingest: 1 },
+    });
+
+    // ---- 4-Block Cognitive Infrastructure + Generic Production Pipeline ----
+    const db = this.store.getDatabase();
+    const cogCfg = opts.cognitive ?? {};
+    this.wiki = new WikiStore(db);
+    if (cogCfg.wikiDir) {
+      this.wikiVault = new GitWikiVault({ rootDir: cogCfg.wikiDir });
+      this.wikiVault.syncDiskToStore(this.wiki);
+    }
+    this.memories = new MemoryStore(db);
+    this.tasks = new TaskStore(db);
+    this.inbox = new InboxStore(db);
+
+    this.decisionEngine =
+      cogCfg.decisionEngine ??
+      (cogCfg.openAiApiKey
+        ? new OpenAIDecisionsEngine({
+            apiKey: cogCfg.openAiApiKey,
+            model: cogCfg.decisionModel ?? "gpt-6-luna",
+          })
+        : new HeuristicDecisionEngine());
+
+    this.taskRunner = new TaskRunner({
+      tasks: this.tasks,
+      inbox: this.inbox,
+      decisionEngine: this.decisionEngine,
+    });
+
+    const extractorWorkerId = cogCfg.extractorWorkerId ?? "codex-extractor";
+    const hasExtractorWorker =
+      Boolean(opts.acpBackend) ||
+      this.resolvedWorkers.some((w) => w.id === extractorWorkerId);
+    const extractor = hasExtractorWorker
+      ? new LlmSignalExtractor(
+          new AcpTextCompleter({
+            runtime: this.runtime,
+            workerId: extractorWorkerId,
+            lane: "ingest",
+            cwd: cogCfg.extractorCwd,
+          })
+        )
+      : undefined;
+
+    const fetchers: SourceFetcher[] = [
+      ...(cogCfg.extraFetchers ?? []),
+      new FeishuDocFetcher({
+        fetchCommand: cogCfg.feishuDocFetchCmd,
+        extraHosts: cogCfg.feishuExtraHosts,
+      }),
+      new FeishuMinuteFetcher({
+        fetchCommand: cogCfg.feishuMinuteFetchCmd,
+        extraHosts: cogCfg.feishuExtraHosts,
+      }),
+      new LocalMarkdownFetcher({
+        allowedRoots: cogCfg.wikiDir ? [path.dirname(cogCfg.wikiDir), cogCfg.wikiDir] : undefined,
+      }),
+    ];
+
+    this.ingestion = new IngestionPipeline({
+      db,
+      wiki: this.wiki,
+      wikiVault: this.wikiVault,
+      memories: this.memories,
+      tasks: this.tasks,
+      inbox: this.inbox,
+      decisionEngine: this.decisionEngine,
+      extractor,
+      fetchers,
+      policy: cogCfg.ingestionPolicy,
+      auditStore: this.runtime.audit,
+    });
+
+    // Wire OwnerBot mobile Inbox card resolution directly into Block 4 InboxStore
+    this.ownerBot.setInboxResolveHandler(async ({ inboxId, chosenOptionId, respondedBy }) => {
+      const resolved = await this.inbox.resolve(inboxId, { chosenOptionId, respondedBy });
+      return Boolean(resolved);
     });
 
     const policyConfig = this.resolvePolicyConfig(opts);
@@ -132,6 +262,16 @@ export class PersonalAgentApp {
       ownerNotify: this.ownerBot,
       permissionBroker: this.permissionBroker,
       escalationBroker: this.escalationBroker,
+      interceptors: [
+        createOwnerCognitiveCommandInterceptor({
+          policy: this.policy,
+          gateway: this.gateway,
+          ingestion: this.ingestion,
+          onInboxItemsCreated: async (inboxIds) => {
+            await this.notifyNewInboxItems(inboxIds);
+          },
+        }),
+      ],
       coalescerConfig: {
         interactiveWindowMs: opts.interactiveWindowMs ?? 250,
         observationDebounceMs: opts.observationDebounceMs ?? 15_000,
@@ -148,6 +288,17 @@ export class PersonalAgentApp {
 
     const extraRoutes: AdminRouteHandler[] = [
       ...createChatProxyAdminRoutes(this.orchestrator),
+      createCognitiveAdminRoutes({
+        wiki: this.wiki,
+        wikiVault: this.wikiVault,
+        memories: this.memories,
+        tasks: this.tasks,
+        taskRunner: this.taskRunner,
+        inbox: this.inbox,
+        ingestion: this.ingestion,
+        decisionEngine: this.decisionEngine,
+        auditStore: this.runtime.audit,
+      }),
       ...this.capabilities.createAdminRoutes(),
       ...this.ownerBot.createAdminRoutes(),
       ...(this.localDevGateway ? this.localDevGateway.createAdminRoutes() : []),
@@ -280,6 +431,21 @@ export class PersonalAgentApp {
     await this.consoleServer?.stop();
     await this.adminServer.stop();
     this.store.close();
+  }
+
+  /** Pushes newly created pending Inbox items to OwnerBot mobile cards (Owner ONLY). */
+  async notifyNewInboxItems(inboxIds: string[]): Promise<void> {
+    const ownerScope = buildAccessScope({ audience: "owner_dm", actorId: "owner" });
+    for (const id of inboxIds) {
+      const item = this.inbox.get(id, ownerScope);
+      if (item && item.status === "pending") {
+        try {
+          await this.ownerBot.notifyInboxItem(item);
+        } catch (err) {
+          console.error(`[personal-agent-app] failed to push inbox card ${id}:`, err);
+        }
+      }
+    }
   }
 
   private loadWorkersConfig(opts: PersonalAgentAppOptions): AcpWorkerConfig[] {

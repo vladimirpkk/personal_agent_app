@@ -34,6 +34,19 @@ async function main(): Promise<void> {
     consoleHost,
     consolePort,
     adminAuthToken,
+    cognitive: {
+      wikiDir: path.join(dataDir, "wiki"),
+      openAiApiKey: process.env.OPENAI_API_KEY?.trim() || undefined,
+      decisionModel: process.env.OPENAI_DECISION_MODEL?.trim() || "gpt-6-luna",
+      extractorWorkerId: process.env.EXTRACTOR_WORKER_ID?.trim() || "codex-extractor",
+      extractorCwd: path.join(dataDir, "workers", "extractor-empty-cwd"),
+      feishuDocFetchCmd: process.env.FEISHU_DOC_FETCH_CMD?.trim() || undefined,
+      feishuMinuteFetchCmd: process.env.FEISHU_MINUTE_FETCH_CMD?.trim() || undefined,
+      feishuExtraHosts: (process.env.FEISHU_EXTRA_HOSTS ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    },
   });
 
   const { consoleUrl } = await app.start();
@@ -41,6 +54,7 @@ async function main(): Promise<void> {
   console.log(`  Console URL : ${consoleUrl}`);
   console.log(`  Gateway Mode: ${gatewayMode}`);
   console.log(`  OwnerBot    : ${app.ownerBot.isFeishuEnabled() ? "Feishu WS active" : "Console-only mode"}`);
+  console.log(`  Cognitive   : DecisionEngine=${app.decisionEngine.modelName}, Wiki=${path.join(dataDir, "wiki")}`);
   console.log(`  Policy File : ${policyFile ?? "(built-in default-deny)"}`);
   console.log(`  Workers File: ${workersFile ?? "(none)"}`);
   console.log(`  Auth Token  : ${adminAuthToken ? "enabled" : "disabled (loopback)"}`);

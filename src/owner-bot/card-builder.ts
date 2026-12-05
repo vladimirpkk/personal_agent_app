@@ -1,4 +1,5 @@
 import type { OwnerNotification } from "agent-framework-acp/presets/chat-proxy";
+import type { InboxItem } from "agent-framework-acp/presets/cognitive-memory";
 
 export interface FeishuCardPayload {
   schema: "2.0";
@@ -242,6 +243,80 @@ export function buildUpdatedStatusCard(
         { tag: "markdown", content: `**状态**: ${statusText}` },
       ],
     },
+  };
+}
+
+/**
+ * Builds a Feishu Schema 2.0 Interactive Card for a persistent Cognitive `InboxItem`
+ * (memory conflict arbitration, rule/task confirmation, MR merge gate, handoff).
+ */
+export function buildInboxReviewCard(item: InboxItem): FeishuCardPayload {
+  const headerTemplate =
+    item.kind === "memory_conflict"
+      ? "orange"
+      : item.kind === "merge_ready"
+        ? "green"
+        : item.kind === "task_handoff"
+          ? "red"
+          : "purple";
+
+  const elements: Array<Record<string, unknown>> = [
+    {
+      tag: "markdown",
+      content: item.summary || item.title,
+    },
+  ];
+
+  const options =
+    item.options.length > 0
+      ? item.options
+      : [
+          { id: "approve", label: "✅ 确认" },
+          { id: "dismiss", label: "忽略" },
+        ];
+
+  elements.push({
+    tag: "column_set",
+    flex_mode: "none",
+    columns: options.map((opt, idx) => ({
+      tag: "column",
+      width: "auto",
+      elements: [
+        {
+          tag: "button",
+          text: { tag: "plain_text", content: opt.label },
+          type: idx === 0 ? "primary" : "default",
+          behaviors: [
+            {
+              type: "callback",
+              value: {
+                kind: "inbox.resolve",
+                inboxId: item.id,
+                chosenOptionId: opt.id,
+                optionLabel: opt.label,
+                title: item.title,
+                summary: item.summary,
+              },
+            },
+          ],
+        },
+      ],
+    })),
+  });
+
+  elements.push({
+    tag: "markdown",
+    content: `<font color='grey'>Inbox: ${item.id} · Kind: ${item.kind}</font>`,
+  });
+
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      template: headerTemplate,
+      title: { tag: "plain_text", content: `📥 ${item.title}` },
+    },
+    body: { elements },
   };
 }
 
