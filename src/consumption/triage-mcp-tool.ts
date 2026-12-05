@@ -1,0 +1,196 @@
+import {
+  mcpError,
+  mcpOkJson,
+  type SessionTool,
+} from "agent-framework-acp/kernel";
+import type {
+  InboxStore,
+  TaskPriority,
+  TaskRunner,
+  TaskStore,
+  VisibilityRing,
+} from "agent-framework-acp/presets/cognitive-memory";
+import { triageWorkItem } from "./task-strategies.js";
+
+export interface TriageMcpToolOptions {
+  tasks: TaskStore;
+  inbox: InboxStore;
+  taskRunner: TaskRunner;
+  chatId: string;
+  anchor: string;
+  ring: VisibilityRing;
+  /** Default sourceRef for the current turn (e.g. `msg:${chatId}:${anchor}`). */
+  defaultSourceRef: string;
+  onInboxCreated?: (ids: string[]) => Promise<void> | void;
+}
+
+/**
+ * Controlled write MCP tool (`cog_triage_work`) mounted ONLY for authorized
+ * internal/owner interactive turns (NEVER external chats or stealth observation).
+ *
+ * Exposes the 3 clean triage exits so the conversational Agent can seamlessly
+ * hand work to Block 3 (`Task`) & Block 4 (`Inbox`):
+ * 1. `create_and_run`: record 1 work task -> route via todo-policy.yaml & dynamic assessor
+ * 2. `create_and_handoff`: record 1 human work task with partial findings + notify Inbox
+ * 3. `redirect_no_todo`: mark sourceRef as `triaged_ignored` (0 tasks created)
+ */
+export function buildControlledTriageMcpTool(opts: TriageMcpToolOptions): SessionTool {
+  return {
+    definition: {
+      name: "cog_triage_work",
+      description:
+        "Record the triage outcome of an investigated work request in this chat. Use ONLY when a real work issue/requirement has been diagnosed: (1) `create_and_run` to log a task and dispatch it via policy/strategy; (2) `create_and_handoff` to log a human task with your partial findings and alert the Owner; (3) `redirect_no_todo` when the issue belongs to another owner so passive extractors do not create a duplicate task.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          exit: {
+            type: "string",
+            enum: ["create_and_run", "create_and_handoff", "redirect_no_todo"],
+            description: "Which of the 3 triage exits to execute.",
+          },
+          title: {
+            type: "string",
+            description: "Concise work task title (required for create_and_run / create_and_handoff).",
+          },
+          detail: {
+            type: "string",
+            description: "Concrete problem context, LogID, repro steps, or doc link.",
+          },
+          category: {
+            type: "string",
+            description: "Work category (e.g. knowledge_bug, bugfix, prd_review, ops, general).",
+          },
+          priority: {
+            type: "string",
+            enum: ["p0", "p1", "p2", "p3"],
+            description: "Urgency priority (default p2; p1 for create_and_handoff).",
+          },
+          project: { type: "string", description: "Optional project or repo name." },
+          findingsSummary: {
+            type: "string",
+            description: "Partial investigation findings & blocker (required for create_and_handoff).",
+          },
+          redirectedTo: {
+            type: "string",
+            description: "Person/team redirected to (required for redirect_no_todo).",
+          },
+          reason: {
+            type: "string",
+            description: "Short reason why this is not Owner's task (for redirect_no_todo).",
+          },
+          sourceRef: {
+            type: "string",
+            description: "Optional message/link source reference (defaults to current thread).",
+          },
+        },
+        required: ["exit"],
+      },
+    },
+    handler: async (args) => {
+      const exit = String(args.exit ?? "").trim();
+      const sourceRef =
+        typeof args.sourceRef === "string" && args.sourceRef.trim()
+          ? args.sourceRef.trim()
+          : opts.defaultSourceRef;
+      const threadRef = `${opts.chatId}:${opts.anchor}`;
+      const priority =
+        args.priority === "p0" ||
+        args.priority === "p1" ||
+        args.priority === "p2" ||
+        args.priority === "p3"
+          ? (args.priority as TaskPriority)
+          : undefined;
+
+      if (exit === "redirect_no_todo") {
+        const redirectedTo = String(args.redirectedTo ?? "").trim();
+        if (!redirectedTo) return mcpError("redirectedTo is required for redirect_no_todo");
+        const res = await triageWorkItem(
+          {
+            tasks: opts.tasks,
+            inbox: opts.inbox,
+            taskRunner: opts.taskRunner,
+            onInboxCreated: opts.onInboxCreated,
+          },
+          {
+            exit: "redirect_no_todo",
+            sourceRef,
+            redirectedTo,
+            reason: String(args.reason ?? "redirected_to_owner"),
+          }
+        );
+        return mcpOkJson({ ok: true, exit, sourceRef, ...res });
+      }
+
+      const title = String(args.title ?? "").trim();
+      if (!title) return mcpError("title is required for create_and_run / create_and_handoff");
+
+      if (exit === "create_and_handoff") {
+        const findingsSummary = String(args.findingsSummary ?? args.detail ?? "").trim();
+        if (!findingsSummary) {
+          return mcpError("findingsSummary is required for create_and_handoff");
+        }
+        const res = await triageWorkItem(
+          {
+            tasks: opts.tasks,
+            inbox: opts.inbox,
+            taskRunner: opts.taskRunner,
+            onInboxCreated: opts.onInboxCreated,
+          },
+          {
+            exit: "create_and_handoff",
+            title,
+            detail: typeof args.detail === "string" ? args.detail : undefined,
+            category: typeof args.category === "string" ? args.category : "general",
+            priority: priority ?? "p1",
+            chatId: opts.chatId,
+            threadRef,
+            sourceRef,
+            ring: opts.ring,
+            findingsSummary,
+          }
+        );
+        return mcpOkJson({
+          ok: true,
+          exit,
+          taskId: res.task?.id ?? null,
+          executor: res.task?.executor ?? "human",
+          inboxId: res.inboxId ?? null,
+        });
+      }
+
+      if (exit === "create_and_run") {
+        const res = await triageWorkItem(
+          {
+            tasks: opts.tasks,
+            inbox: opts.inbox,
+            taskRunner: opts.taskRunner,
+            onInboxCreated: opts.onInboxCreated,
+          },
+          {
+            exit: "create_and_run",
+            title,
+            detail: typeof args.detail === "string" ? args.detail : undefined,
+            category: typeof args.category === "string" ? args.category : "general",
+            priority: priority ?? "p2",
+            project: typeof args.project === "string" ? args.project : undefined,
+            chatId: opts.chatId,
+            threadRef,
+            sourceRef,
+            ring: opts.ring,
+          }
+        );
+        return mcpOkJson({
+          ok: true,
+          exit,
+          taskId: res.task?.id ?? null,
+          status: res.task?.status ?? null,
+          strategy: res.task?.strategy ?? null,
+          executor: res.task?.executor ?? null,
+          inboxId: res.inboxId ?? null,
+        });
+      }
+
+      return mcpError(`Unsupported exit: ${exit}`);
+    },
+  };
+}

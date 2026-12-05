@@ -168,7 +168,7 @@ rules:
     assert.match(ctxItem.text, /先给根因结论/);
     assert.doesNotMatch(ctxItem.text, /年终绩效 S 级/);
 
-    // Verify all 5 read-only cognitive MCP tools are mounted on the session!
+    // Verify all 5 read-only cognitive MCP tools + controlled `cog_triage_work` are mounted on internal interactive turn!
     const ep = acp.endpoints.get(rdTurn.session.sessionKey)!;
     const toolNames = ep.tools.map((t) => t.name);
     for (const expected of [
@@ -177,8 +177,9 @@ rules:
       "cog_wiki_read",
       "cog_evidence_get",
       "cog_tasks_list",
+      "cog_triage_work",
     ]) {
-      assert.ok(toolNames.includes(expected), `Missing read-only MCP tool: ${expected}`);
+      assert.ok(toolNames.includes(expected), `Missing cognitive MCP tool: ${expected}`);
     }
 
     // ---- 2. Stage 3B Scenario 1: Triage Bug -> agent_workflow -> thread LGTM -> Inbox Merge -> Done ----
@@ -284,6 +285,22 @@ rules:
     assert.equal(retAudit.status, 200);
     const { retrievals } = (await retAudit.json()) as { retrievals: unknown[] };
     assert.ok(retrievals.length >= 1, "Expected retrieval funnel audit records");
+
+    // ---- 7. CognitiveScheduler: 3-column Morning Digest preview (dryRun) ----
+    const digestResp = await fetch(`${consoleUrl}/api/cognitive/digest/send`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: true }),
+    });
+    assert.equal(digestResp.status, 200);
+    const digestJson = (await digestResp.json()) as {
+      sent: boolean;
+      digest: { markdown: string; humanTasksCount: number; pendingInboxCount: number };
+    };
+    assert.equal(digestJson.sent, false);
+    assert.match(digestJson.digest.markdown, /今日我的真实待办/);
+    assert.match(digestJson.digest.markdown, /待我 3 秒拍板/);
+    assert.ok(digestJson.digest.humanTasksCount >= 1);
   } finally {
     await app.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -53,12 +53,14 @@ import {
   buildReadOnlyCognitiveMcpTools,
   resolveAccessScopeFromPrincipal,
 } from "./consumption/cognitive-mcp-tools.js";
+import { CognitiveScheduler } from "./consumption/cognitive-scheduler.js";
 import {
   createAgentPrepStrategy,
   createAgentWorkflowStrategy,
   triageWorkItem,
   type TriageDecisionInput,
 } from "./consumption/task-strategies.js";
+import { buildControlledTriageMcpTool } from "./consumption/triage-mcp-tool.js";
 import { HttpWsGatewayClient, type HttpWsGatewayClientOptions } from "./gateways/http-ws-gateway.js";
 import { LocalDevGateway } from "./gateways/local-dev-gateway.js";
 import { ChatStreamIngestionObserver } from "./ingestion/chat-stream-observer.js";
@@ -100,6 +102,12 @@ export interface CognitiveAppConfig {
   chatIngestDebounceMs?: number;
   /** Enable Mode A hot context injection & 5 read-only cognitive MCP tools. Default true. */
   enableConsumption?: boolean;
+  /** Enable automatic background priority task queue polling (default false until opted in). */
+  enableTaskQueueLoop?: boolean;
+  taskPollIntervalMs?: number;
+  /** Enable daily 09:00 3-column morning digest card to OwnerBot (default true). */
+  enableMorningDigest?: boolean;
+  digestHour?: number;
 }
 
 export interface PersonalAgentAppOptions {
@@ -163,6 +171,7 @@ export class PersonalAgentApp {
   readonly ingestion: IngestionPipeline;
   readonly feedbackIngestor: FeedbackIngestor;
   readonly chatStreamObserver: ChatStreamIngestionObserver;
+  readonly cognitiveScheduler: CognitiveScheduler;
   readonly capabilities: CapabilitiesInventory;
   readonly adminServer: AdminHttpServer;
   readonly consoleServer?: ConsoleWebServer;
@@ -364,6 +373,21 @@ export class PersonalAgentApp {
       },
     });
 
+    this.cognitiveScheduler = new CognitiveScheduler({
+      db,
+      tasks: this.tasks,
+      taskRunner: this.taskRunner,
+      inbox: this.inbox,
+      ownerBot: this.ownerBot,
+      enableTaskQueueLoop: Boolean(cogCfg.enableTaskQueueLoop),
+      taskPollIntervalMs: cogCfg.taskPollIntervalMs,
+      enableMorningDigest: cogCfg.enableMorningDigest !== false,
+      digestHour: cogCfg.digestHour ?? 9,
+      onInboxItemsCreated: async (inboxIds) => {
+        await this.notifyNewInboxItems(inboxIds);
+      },
+    });
+
     this.orchestrator = new ChatProxyOrchestrator({
       runtime: this.runtime,
       gateway: this.gateway,
@@ -383,10 +407,10 @@ export class PersonalAgentApp {
       ],
       observers: [this.chatStreamObserver.asObserver()],
       extraToolsProvider: consumptionEnabled
-        ? (_grant, turnCtx) => {
+        ? (grant, turnCtx) => {
             if (!turnCtx) return [];
             const scope = resolveAccessScopeFromPrincipal(turnCtx.principal, turnCtx.chatId);
-            return buildReadOnlyCognitiveMcpTools({
+            const readOnlyTools = buildReadOnlyCognitiveMcpTools({
               wiki: this.wiki,
               memories: this.memories,
               tasks: this.tasks,
@@ -394,6 +418,29 @@ export class PersonalAgentApp {
               auditStore: this.runtime.audit,
               scope,
             });
+            // Controlled `cog_triage_work` ONLY mounted on authorized non-external interactive turns!
+            const allowTriage =
+              grant.executionMode === "interactive" &&
+              !grant.stealth &&
+              !turnCtx.principal.isExternalChat;
+            if (!allowTriage) return readOnlyTools;
+
+            const ring = turnCtx.principal.isSelfChat
+              ? "owner_private"
+              : (`chat_local:${turnCtx.chatId}` as const);
+            return [
+              ...readOnlyTools,
+              buildControlledTriageMcpTool({
+                tasks: this.tasks,
+                inbox: this.inbox,
+                taskRunner: this.taskRunner,
+                chatId: turnCtx.chatId,
+                anchor: turnCtx.anchor,
+                ring,
+                defaultSourceRef: `msg:${turnCtx.chatId}:${turnCtx.anchor}`,
+                onInboxCreated: (ids) => this.notifyNewInboxItems(ids),
+              }),
+            ];
           }
         : undefined,
       onDraftSent: async ({ draft, originalText, finalText, edited }) => {
@@ -453,6 +500,14 @@ export class PersonalAgentApp {
             },
             body
           );
+          ctx.sendJson(200, res);
+          return true;
+        }
+        if (ctx.method === "POST" && ctx.pathname === "/api/cognitive/digest/send") {
+          const body = await ctx.readJson();
+          const res = await this.cognitiveScheduler.sendMorningDigest({
+            dryRun: Boolean(body.dryRun),
+          });
           ctx.sendJson(200, res);
           return true;
         }
@@ -571,6 +626,7 @@ export class PersonalAgentApp {
 
     await this.ownerBot.start((ev) => this.orchestrator.handleGatewayEvent(ev));
     await this.orchestrator.start();
+    this.cognitiveScheduler.start();
     if (this.policyReloader && this.opts.watchPolicy !== false) {
       this.policyReloader.startWatching();
     }
@@ -585,6 +641,7 @@ export class PersonalAgentApp {
     if (!this.started) return;
     this.started = false;
     this.policyReloader?.stop();
+    this.cognitiveScheduler.stop();
     this.chatStreamObserver.stop();
     await this.ownerBot.stop();
     await this.orchestrator.stop();

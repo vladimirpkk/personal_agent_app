@@ -52,6 +52,10 @@ async function main(): Promise<void> {
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),
+      enableTaskQueueLoop: process.env.TASK_AUTO_RUN !== "0",
+      taskPollIntervalMs: Number.parseInt(process.env.TASK_POLL_INTERVAL_MS ?? "60000", 10) || 60_000,
+      enableMorningDigest: process.env.MORNING_DIGEST_ENABLED !== "0",
+      digestHour: Number.parseInt(process.env.MORNING_DIGEST_HOUR ?? "9", 10) || 9,
     },
   });
 
