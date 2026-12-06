@@ -419,6 +419,7 @@ export class PersonalAgentApp {
       permissionEvaluatorFactory:
         permissionMode === "no_permission" ? () => () => "auto_allow" : undefined,
       allowPeerDirectoryAndForward: true,
+      topicPresenceThreadsOnly: true,
       escalationBroker: this.escalationBroker,
       interceptors: [
         createOwnerCognitiveCommandInterceptor({
