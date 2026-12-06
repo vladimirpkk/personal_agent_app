@@ -164,6 +164,9 @@ test("Stage 2A: Owner /remember /todo /ingest commands, non-owner blocking, and 
       wikiDir: path.join(tmpDir, "wiki"),
       extractorWorkerId: "codex-extractor",
       extraFetchers: [mockDocFetcher],
+      ingestionPolicy: {
+        documentTaskAllowlist: ["PrdDoc99"],
+      },
     },
   });
 
@@ -204,7 +207,24 @@ test("Stage 2A: Owner /remember /todo /ingest commands, non-owner blocking, and 
     assert.ok(replies.some((m) => m.text.includes("/remember 完成")));
     assert.ok(replies.some((m) => m.text.includes("/todo 完成")));
 
-    // 3. Owner runs /ingest <feishu-doc-url> -> invokes codex-extractor + indexes Wiki + sends Inbox card!
+    // 3a. Unallowlisted Wiki/Doc MUST NOT extract tasks (default-deny), while Wiki & Memory still ingest
+    acp.nextExtractorReply = JSON.stringify({
+      memories: [{ kind: "fact", subject: "历史归档", content: "这是一份不提取待办的历史文档" }],
+      tasks: [{ title: "不应进入待办的历史诉求", detail: "应被白名单拦截", category: "general" }],
+    });
+    const unallowlistedReport = await app.ingestion.ingest({
+      sourceType: "document",
+      sourceId: "feishu_doc:ArchiveDoc01",
+      sourceRef: "https://www.feishu.cn/docx/ArchiveDoc01",
+      title: "历史归档文档",
+      secLabel: "L2",
+      text: "需要跟进的历史事项",
+    });
+    assert.equal(unallowlistedReport.memoriesAdded.length, 1);
+    assert.equal(unallowlistedReport.tasksCreated.length, 0);
+    assert.equal(unallowlistedReport.inboxCreated.length, 0);
+
+    // 3b. Owner runs /ingest <allowlisted-feishu-doc-url> -> invokes codex-extractor + indexes Wiki + sends Inbox card!
     acp.nextExtractorReply = JSON.stringify({
       memories: [{ kind: "fact", subject: "搜索改版", content: "搜索改版目标是优化排序相关性" }],
       tasks: [{ title: "周五前完成搜索改版 PRD 评审", detail: "请周五前给出评审意见", category: "prd_review" }],

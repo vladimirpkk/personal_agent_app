@@ -1,0 +1,17 @@
+# Declarative Cognitive Ingestion Policy
+# Copy to config/ingestion-policy.yaml to customize without modifying code.
+
+manualCommands: auto_commit
+autoFacts: auto_commit
+autoPreferences: review_in_inbox
+autoTasks: review_in_inbox
+wikiUpdates: auto_commit
+supersedeConfidenceThreshold: 0.75
+
+# Default-Deny allowlist for extracting candidate work tasks from Wiki / Doc sources (`sourceType: "document"`).
+# Empty by default: documents only distill Wiki + Memories and NEVER generate work tasks / Inbox task cards
+# unless explicitly listed here.
+# Supported match forms (case-insensitive against sourceId, sourceRef/URL, title, or wiki slug):
+#   - Document token or URL substring, e.g. "DOC_TOKEN_EXAMPLE" or "https://example.com/wiki/abc"
+#   - Glob pattern with `*`, e.g. "*行动项*" or "topics/weekly-action-*"
+documentTaskAllowlist: []

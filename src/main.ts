@@ -42,6 +42,8 @@ async function main(): Promise<void> {
       extractorCwd: path.join(dataDir, "workers", "extractor-empty-cwd"),
       taskWorkerId: process.env.TASK_WORKER_ID?.trim() || "codex",
       todoPolicyFile: process.env.TODO_POLICY_FILE ?? resolveDefaultConfigPath("todo-policy.yaml"),
+      ingestionPolicyFile:
+        process.env.INGESTION_POLICY_FILE ?? resolveDefaultConfigPath("ingestion-policy.yaml"),
       feishuDocFetchCmd: process.env.FEISHU_DOC_FETCH_CMD?.trim() || undefined,
       feishuMinuteFetchCmd: process.env.FEISHU_MINUTE_FETCH_CMD?.trim() || undefined,
       feishuExtraHosts: (process.env.FEISHU_EXTRA_HOSTS ?? "")

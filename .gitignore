@@ -10,6 +10,7 @@ data/
 config/policy.yaml
 config/workers.yaml
 config/todo-policy.yaml
+config/ingestion-policy.yaml
 .venv/
 __pycache__/
 *.pyc

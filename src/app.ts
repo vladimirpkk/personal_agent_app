@@ -40,6 +40,7 @@ import {
   WikiStore,
   buildAccessScope,
   createCognitiveAdminRoutes,
+  parseIngestionPolicyYaml,
   parseTaskPolicyYaml,
   type DecisionEngine,
   type IngestionPolicyConfig,
@@ -94,6 +95,8 @@ export interface CognitiveAppConfig {
   feishuExtraHosts?: string[];
   /** Extra custom SourceFetchers (e.g. tests or additional platforms). */
   extraFetchers?: SourceFetcher[];
+  /** Path to optional declarative `ingestion-policy.yaml` file (controls `documentTaskAllowlist`, etc.). */
+  ingestionPolicyFile?: string;
   /** Optional overrides for ingestion policy. */
   ingestionPolicy?: Partial<IngestionPolicyConfig>;
   /** Explicit allowlist of chatIds for passive background observation (Stage 2B). */
@@ -294,6 +297,14 @@ export class PersonalAgentApp {
       }),
     ];
 
+    const resolvedIngestionPolicy: Partial<IngestionPolicyConfig> | undefined =
+      cogCfg.ingestionPolicyFile && fs.existsSync(cogCfg.ingestionPolicyFile)
+        ? {
+            ...parseIngestionPolicyYaml(fs.readFileSync(cogCfg.ingestionPolicyFile, "utf8")),
+            ...(cogCfg.ingestionPolicy ?? {}),
+          }
+        : cogCfg.ingestionPolicy;
+
     this.ingestion = new IngestionPipeline({
       db,
       wiki: this.wiki,
@@ -304,7 +315,7 @@ export class PersonalAgentApp {
       decisionEngine: this.decisionEngine,
       extractor,
       fetchers,
-      policy: cogCfg.ingestionPolicy,
+      policy: resolvedIngestionPolicy,
       auditStore: this.runtime.audit,
     });
 
