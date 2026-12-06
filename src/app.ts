@@ -101,6 +101,8 @@ export interface CognitiveAppConfig {
   ingestionPolicy?: Partial<IngestionPolicyConfig>;
   /** Explicit allowlist of chatIds for passive background observation (Stage 2B). */
   watchChatIds?: string[];
+  /** Silently watch internal 1v1 DMs to propose candidate work tasks into Owner Inbox without replying to sender. */
+  watchInternalDms?: boolean;
   /** Batch debounce window in ms for passive chat ingestion (default 20_000). */
   chatIngestDebounceMs?: number;
   /** Enable Mode A hot context injection & 5 read-only cognitive MCP tools. Default true. */
@@ -139,6 +141,12 @@ export interface PersonalAgentAppOptions {
   observationDebounceMs?: number;
   /** Public directory for `agent-console` UI assets. */
   publicDir?: string;
+  /**
+   * Permission mode for interactive/chat ACP turns:
+   * - `"no_permission"` (default): auto-allows all ACP tool/bash requests (governed by Skills + systemPrompt instead of approval popups or bash denials)
+   * - `"profile_strict"`: uses profile-based `createChatPermissionEvaluator` (owner asks approval, `*_ro` denies destructive tools)
+   */
+  permissionMode?: "no_permission" | "profile_strict";
   /** Cognitive 4-block substrate & production ingestion options. */
   cognitive?: CognitiveAppConfig;
 }
@@ -378,6 +386,7 @@ export class PersonalAgentApp {
       taskRunner: this.taskRunner,
       ingestion: this.ingestion,
       watchChatIds: cogCfg.watchChatIds,
+      watchInternalDms: cogCfg.watchInternalDms,
       batchDebounceMs: cogCfg.chatIngestDebounceMs,
       onInboxItemsCreated: async (inboxIds) => {
         await this.notifyNewInboxItems(inboxIds);
@@ -399,12 +408,17 @@ export class PersonalAgentApp {
       },
     });
 
+    const permissionMode = opts.permissionMode ?? "no_permission";
+
     this.orchestrator = new ChatProxyOrchestrator({
       runtime: this.runtime,
       gateway: this.gateway,
       policy: this.policy,
       ownerNotify: this.ownerBot,
       permissionBroker: this.permissionBroker,
+      permissionEvaluatorFactory:
+        permissionMode === "no_permission" ? () => () => "auto_allow" : undefined,
+      allowPeerDirectoryAndForward: true,
       escalationBroker: this.escalationBroker,
       interceptors: [
         createOwnerCognitiveCommandInterceptor({
@@ -467,7 +481,7 @@ export class PersonalAgentApp {
         interactiveWindowMs: opts.interactiveWindowMs ?? 250,
         observationDebounceMs: opts.observationDebounceMs ?? 15_000,
       },
-      schedulePollIntervalMs: 5_000,
+      schedulePollIntervalMs: 2_000,
       fallbackReplyText: "抱歉，本次处理出现异常，请稍后再试或查看后台 Trace。",
     });
 

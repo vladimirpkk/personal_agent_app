@@ -34,6 +34,8 @@ async function main(): Promise<void> {
     consoleHost,
     consolePort,
     adminAuthToken,
+    permissionMode:
+      process.env.PERMISSION_MODE === "profile_strict" ? "profile_strict" : "no_permission",
     cognitive: {
       wikiDir: path.join(dataDir, "wiki"),
       openAiApiKey: process.env.OPENAI_API_KEY?.trim() || undefined,
@@ -54,6 +56,7 @@ async function main(): Promise<void> {
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),
+      watchInternalDms: process.env.WATCH_INTERNAL_DMS !== "0",
       enableTaskQueueLoop: process.env.TASK_AUTO_RUN !== "0",
       taskPollIntervalMs: Number.parseInt(process.env.TASK_POLL_INTERVAL_MS ?? "60000", 10) || 60_000,
       enableMorningDigest: process.env.MORNING_DIGEST_ENABLED !== "0",

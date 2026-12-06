@@ -18,6 +18,8 @@ export interface ChatStreamObserverOptions {
   ingestion: IngestionPipeline;
   /** Explicit allowlist of chatIds for passive observation (empty => self-chat + bound task threads only). */
   watchChatIds?: string[];
+  /** If true, silently watch internal 1v1 DMs (`chatType === "p2p"` and `!isExternal`) to capture candidate tasks/memories into Owner Inbox without replying to the sender. */
+  watchInternalDms?: boolean;
   /** If true, also passively observe any chat listed in policy.yaml chatGroups. Default false (strict opt-in). */
   includePolicyGroups?: boolean;
   /** Batch debounce window in ms for aggregating burst chat messages (default 20_000). */
@@ -189,6 +191,13 @@ export class ChatStreamIngestionObserver {
 
   private isChatWatched(event: InboundMessageEvent): boolean {
     if (event.conversation.isSelfChat) return true;
+    if (
+      this.opts.watchInternalDms &&
+      event.message.chatType === "p2p" &&
+      !event.conversation.isExternal
+    ) {
+      return true;
+    }
     const chatId = event.message.chatId;
     if (this.watchSet.has("*") || this.watchSet.has(chatId)) return true;
     if (this.opts.includePolicyGroups) {
