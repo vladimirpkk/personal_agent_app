@@ -1013,6 +1013,7 @@
     retrievals: [],
     selectedWikiSlug: "",
     selectedMemIds: new Set(),
+    selectedWikiSlugs: new Set(),
     pages: { inbox: 1, tasks: 1, memories: 1, wiki: 1 },
     pageSize: { inbox: 10, tasks: 10, memories: 10, wiki: 12 },
   };
@@ -1191,12 +1192,48 @@
     });
   }
 
+  function buildRingOptions(currentRing) {
+    const opts = [
+      { value: "owner_private", label: "仅自己 (owner_private)" },
+      { value: "team_shared", label: "团队共享 (team_shared)" },
+      { value: "external_safe", label: "对外可用 (external_safe)" },
+    ];
+    if (currentRing && !opts.some((o) => o.value === currentRing)) {
+      opts.unshift({ value: currentRing, label: `当前会话 (${currentRing})` });
+    }
+    return opts
+      .map(
+        (o) =>
+          `<option value="${esc(o.value)}" ${o.value === currentRing ? "selected" : ""}>${esc(o.label)}</option>`
+      )
+      .join("");
+  }
+
   function updateBatchMemBtn() {
-    const btn = $("cog-mem-batch-retract");
-    if (!btn) return;
     const n = cogState.selectedMemIds.size;
-    btn.classList.toggle("hidden", n === 0);
-    btn.textContent = `批量撤回已选 (${n})`;
+    const retractBtn = $("cog-mem-batch-retract");
+    const teamBtn = $("cog-mem-batch-team");
+    const privBtn = $("cog-mem-batch-private");
+    if (retractBtn) {
+      retractBtn.classList.toggle("hidden", n === 0);
+      retractBtn.textContent = `批量撤回 (${n})`;
+    }
+    if (teamBtn) {
+      teamBtn.classList.toggle("hidden", n === 0);
+      teamBtn.textContent = `批量设 team_shared (${n})`;
+    }
+    if (privBtn) {
+      privBtn.classList.toggle("hidden", n === 0);
+      privBtn.textContent = `批量降 owner_private (${n})`;
+    }
+  }
+
+  function updateBatchWikiBtn() {
+    const n = cogState.selectedWikiSlugs.size;
+    const bar = $("cog-wiki-batch-bar");
+    if (bar) bar.classList.toggle("hidden", n === 0);
+    if ($("cog-wiki-batch-team")) $("cog-wiki-batch-team").textContent = `批量设 team_shared (${n})`;
+    if ($("cog-wiki-batch-private")) $("cog-wiki-batch-private").textContent = `批量降 owner_private (${n})`;
   }
 
   function renderCogMemories() {
@@ -1234,8 +1271,10 @@
               <div class="small muted mt">来源: ${esc(m.sourceRef)} · ${fmtTime(m.updatedAtMs)}</div>
               ${m.status === "active" ? `
               <div class="row mt">
+                <select data-mem-ring-set="${esc(m.id)}" title="自由升级或降级使用范围">
+                  ${buildRingOptions(m.ring)}
+                </select>
                 <button class="btn small danger" data-mem-retract="${esc(m.id)}">撤回/遗忘</button>
-                ${m.ring !== "team_shared" ? `<button class="btn small" data-mem-promote="${esc(m.id)}">升至 team_shared</button>` : ""}
               </div>` : ""}
             </div>`
           )
@@ -1259,11 +1298,11 @@
         await refreshCognitive();
       });
     });
-    document.querySelectorAll("[data-mem-promote]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        await api(`/api/cognitive/memories/${encodeURIComponent(btn.dataset.memPromote)}`, {
+    document.querySelectorAll("[data-mem-ring-set]").forEach((sel) => {
+      sel.addEventListener("change", async () => {
+        await api(`/api/cognitive/memories/${encodeURIComponent(sel.dataset.memRingSet)}`, {
           method: "PATCH",
-          body: JSON.stringify({ promoteRing: "team_shared", actorId: "console_owner" }),
+          body: JSON.stringify({ promoteRing: sel.value, actorId: "console_owner" }),
         });
         await refreshCognitive();
       });
@@ -1280,7 +1319,8 @@
     const q = ($("cog-wiki-search")?.value || "").trim().toLowerCase();
     const ringFilter = $("cog-wiki-ring")?.value || "";
     const filtered = cogState.wiki.filter((p) => {
-      if (ringFilter && p.ring !== ringFilter) return false;
+      if (ringFilter === "chat_local" && !String(p.ring || "").startsWith("chat_local:")) return false;
+      if (ringFilter && ringFilter !== "chat_local" && p.ring !== ringFilter) return false;
       if (!q) return true;
       return `${p.title || ""} ${p.slug || ""} ${p.summary || ""}`.toLowerCase().includes(q);
     });
@@ -1295,11 +1335,16 @@
           .map(
             (p) => `
             <div class="cog-wiki-row ${cogState.selectedWikiSlug === p.slug ? "selected" : ""}" data-wiki-open="${esc(p.slug)}">
-              <div class="row between">
-                <strong class="small">${esc(p.title)}</strong>
-                <div class="row">
+              <div class="row between" style="gap:8px">
+                <label class="row" style="gap:8px;cursor:pointer;flex:1;min-width:0">
+                  <input type="checkbox" data-wiki-chk="${esc(p.slug)}" ${cogState.selectedWikiSlugs.has(p.slug) ? "checked" : ""} />
+                  <strong class="small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.title)}</strong>
+                </label>
+                <div class="row" style="gap:6px;flex-shrink:0">
                   ${p.humanLocked ? `<span class="tag warn">🔒</span>` : ""}
-                  <span class="tag muted">${esc(p.ring)}</span>
+                  <select data-wiki-ring-set="${esc(p.slug)}" style="font-size:11px;padding:3px 6px" title="直接升级或降级使用范围">
+                    ${buildRingOptions(p.ring)}
+                  </select>
                 </div>
               </div>
               <div class="small mono muted" style="font-size:11px;margin-top:2px">${esc(p.slug)}</div>
@@ -1308,6 +1353,33 @@
           .join("")
       : `<div class="muted small">当前筛选下无匹配 Wiki 文档</div>`;
 
+    document.querySelectorAll("[data-wiki-chk]").forEach((chk) => {
+      chk.addEventListener("click", (e) => e.stopPropagation());
+      chk.addEventListener("change", () => {
+        if (chk.checked) cogState.selectedWikiSlugs.add(chk.dataset.wikiChk);
+        else cogState.selectedWikiSlugs.delete(chk.dataset.wikiChk);
+        updateBatchWikiBtn();
+      });
+    });
+    document.querySelectorAll("[data-wiki-ring-set]").forEach((sel) => {
+      sel.addEventListener("click", (e) => e.stopPropagation());
+      sel.addEventListener("change", async (e) => {
+        e.stopPropagation();
+        const slug = sel.dataset.wikiRingSet;
+        const targetRing = sel.value;
+        await api(`/api/cognitive/wiki/${encodeURIComponent(slug)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ ring: targetRing, actorId: "console_owner" }),
+        });
+        $("cog-wiki-msg").textContent = `已将 ${slug} 使用范围切换为 ${targetRing}`;
+        await refreshCognitive();
+        if (cogState.selectedWikiSlug === slug) {
+          const data = await api(`/api/cognitive/wiki/${encodeURIComponent(slug)}`);
+          if (data.rawMarkdown) $("cog-wiki-editor").value = data.rawMarkdown;
+          if ($("cog-wiki-editor-ring") && data.page?.ring) $("cog-wiki-editor-ring").value = data.page.ring;
+        }
+      });
+    });
     document.querySelectorAll("[data-wiki-open]").forEach((el) => {
       el.addEventListener("click", async () => {
         const slug = el.dataset.wikiOpen;
@@ -1317,9 +1389,13 @@
         $("cog-wiki-slug").value = slug;
         $("cog-wiki-editor").value =
           data.rawMarkdown || (data.sections || []).map((x) => `## ${x.heading}\n${x.content}`).join("\n\n");
+        if ($("cog-wiki-editor-ring") && data.page?.ring) {
+          $("cog-wiki-editor-ring").innerHTML = buildRingOptions(data.page.ring);
+        }
         $("cog-wiki-msg").textContent = `已加载 ${slug}`;
       });
     });
+    updateBatchWikiBtn();
 
     renderPager("cog-wiki-pager", filtered.length, cogState.pages.wiki, ps, (p) => {
       cogState.pages.wiki = p;
@@ -1369,6 +1445,7 @@
     cogState.wiki = wikiRes.pages || [];
     cogState.retrievals = retRes.retrievals || [];
     cogState.selectedMemIds.clear();
+    cogState.selectedWikiSlugs.clear();
 
     renderCogInbox();
     renderCogTasks();
@@ -1439,6 +1516,22 @@
     cogState.selectedMemIds.clear();
     await refreshCognitive();
   });
+  async function batchSetMemoryRing(targetRing) {
+    const ids = [...cogState.selectedMemIds];
+    if (!ids.length) return;
+    await Promise.all(
+      ids.map((id) =>
+        api(`/api/cognitive/memories/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ promoteRing: targetRing, actorId: "console_owner" }),
+        })
+      )
+    );
+    cogState.selectedMemIds.clear();
+    await refreshCognitive();
+  }
+  $("cog-mem-batch-team")?.addEventListener("click", () => void batchSetMemoryRing("team_shared"));
+  $("cog-mem-batch-private")?.addEventListener("click", () => void batchSetMemoryRing("owner_private"));
   $("cog-wiki-search")?.addEventListener("input", () => {
     cogState.pages.wiki = 1;
     renderCogWiki();
@@ -1446,6 +1539,36 @@
   $("cog-wiki-ring")?.addEventListener("change", () => {
     cogState.pages.wiki = 1;
     renderCogWiki();
+  });
+  async function batchSetWikiRing(targetRing) {
+    const slugs = [...cogState.selectedWikiSlugs];
+    if (!slugs.length) return;
+    await Promise.all(
+      slugs.map((slug) =>
+        api(`/api/cognitive/wiki/${encodeURIComponent(slug)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ ring: targetRing, actorId: "console_owner" }),
+        })
+      )
+    );
+    cogState.selectedWikiSlugs.clear();
+    $("cog-wiki-msg").textContent = `已批量将 ${slugs.length} 篇文档切换为 ${targetRing}`;
+    await refreshCognitive();
+  }
+  $("cog-wiki-batch-team")?.addEventListener("click", () => void batchSetWikiRing("team_shared"));
+  $("cog-wiki-batch-private")?.addEventListener("click", () => void batchSetWikiRing("owner_private"));
+  $("cog-wiki-editor-ring")?.addEventListener("change", async () => {
+    const slug = $("cog-wiki-slug").value.trim();
+    const targetRing = $("cog-wiki-editor-ring").value;
+    if (!slug || !targetRing) return;
+    await api(`/api/cognitive/wiki/${encodeURIComponent(slug)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ ring: targetRing, actorId: "console_owner" }),
+    });
+    const data = await api(`/api/cognitive/wiki/${encodeURIComponent(slug)}`);
+    if (data.rawMarkdown) $("cog-wiki-editor").value = data.rawMarkdown;
+    $("cog-wiki-msg").textContent = `已将 ${slug} 使用范围切换为 ${targetRing}`;
+    await refreshCognitive();
   });
   $("cog-wiki-delete-btn")?.addEventListener("click", async () => {
     const slug = $("cog-wiki-slug").value.trim();

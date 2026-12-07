@@ -651,8 +651,11 @@
                   <option value="">全部安全环</option>
                   <option value="owner_private">owner_private</option>
                   <option value="team_shared">team_shared</option>
+                  <option value="external_safe">external_safe</option>
                   <option value="chat_local">chat_local:*</option>
                 </select>
+                <button id="cog-mem-batch-team" class="btn small hidden">批量设 team_shared</button>
+                <button id="cog-mem-batch-private" class="btn small hidden">批量降 owner_private</button>
                 <button id="cog-mem-batch-retract" class="btn small danger hidden">批量撤回已选</button>
               </div>
             </div>
@@ -679,7 +682,13 @@
                     <option value="">全部环</option>
                     <option value="owner_private">owner_private</option>
                     <option value="team_shared">team_shared</option>
+                    <option value="external_safe">external_safe</option>
+                    <option value="chat_local">chat_local:*</option>
                   </select>
+                </div>
+                <div id="cog-wiki-batch-bar" class="cog-toolbar mt hidden">
+                  <button id="cog-wiki-batch-team" class="btn small">批量设 team_shared</button>
+                  <button id="cog-wiki-batch-private" class="btn small">批量降 owner_private</button>
                 </div>
                 <div id="cog-wiki-list" class="stack mt"></div>
                 <div id="cog-wiki-pager" class="cog-pager"></div>
@@ -687,6 +696,11 @@
               <div>
                 <div class="row">
                   <input id="cog-wiki-slug" placeholder="页面 slug，如 topics/guide" style="flex:1" />
+                  <select id="cog-wiki-editor-ring" title="切换当前文档使用范围">
+                    <option value="owner_private">仅自己 (owner_private)</option>
+                    <option value="team_shared">团队共享 (team_shared)</option>
+                    <option value="external_safe">对外可用 (external_safe)</option>
+                  </select>
                   <button id="cog-wiki-save-btn" class="btn small primary">保存并重建索引</button>
                   <button id="cog-wiki-delete-btn" class="btn small danger">删除此文档</button>
                 </div>
