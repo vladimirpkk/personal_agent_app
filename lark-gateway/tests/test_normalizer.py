@@ -1,5 +1,6 @@
 from lark_gateway.normalizer import (
     extract_attachments,
+    extract_mentioned_user_ids,
     normalize_inbound_message,
     normalize_timestamp_ms,
 )
@@ -92,3 +93,80 @@ def test_extract_attachments():
     assert file_att == [
         {"kind": "file", "resourceKey": "file_k1", "name": "spec.pdf", "mime": "application/pdf"}
     ]
+
+
+def _encode_at_prop(user_id: str, label: str = "@User") -> bytes:
+    uid_b = user_id.encode("utf-8")
+    lbl_b = label.encode("utf-8")
+    return bytes([0x0A, len(uid_b)]) + uid_b + bytes([0x12, len(lbl_b)]) + lbl_b
+
+
+def test_self_mention_detected_from_richtext_even_when_push_at_me_false():
+    owner_id = "u_owner_12345"
+    content_data = {
+        "richText": {
+            "elementIds": ["1"],
+            "elements": {
+                "dictionary": {
+                    "1": {"tag": 5, "property": _encode_at_prop(owner_id, "@Owner")},
+                    "2": {"tag": 5, "property": _encode_at_prop("all", "@All")},
+                }
+            },
+        }
+    }
+    assert extract_mentioned_user_ids(content_data) == [owner_id]
+
+    ev_self_at = normalize_inbound_message(
+        {
+            "msg_id": "m_self_at",
+            "chat_id": "c_rd",
+            "chat_type": 2,
+            "scope": "topic",
+            "anchor": "root_1",
+            "msg_type": 4,
+            "msg_type_name": "TEXT",
+            "from_id": owner_id,
+            "at_me": False,
+            "create_time": 1700000010,
+            "content": "@Owner 继续改一下",
+            "content_data": content_data,
+        },
+        seq=9,
+        account_id="acc1",
+        owner_user_id=owner_id,
+    )
+    assert ev_self_at["sender"]["isSelfAccount"] is True
+    assert ev_self_at["flags"]["atMe"] is True
+
+    # Mentioning another user or @all must NOT set atMe=True
+    other_data = {
+        "richText": {
+            "elementIds": ["1", "2"],
+            "elements": {
+                "dictionary": {
+                    "1": {"tag": 5, "property": _encode_at_prop("u_other", "@Other")},
+                    "2": {"tag": 5, "property": _encode_at_prop("all", "@All")},
+                }
+            },
+        }
+    }
+    ev_other_at = normalize_inbound_message(
+        {
+            "msg_id": "m_other_at",
+            "chat_id": "c_rd",
+            "chat_type": 2,
+            "scope": "topic",
+            "anchor": "root_1",
+            "msg_type": 4,
+            "msg_type_name": "TEXT",
+            "from_id": owner_id,
+            "at_me": False,
+            "create_time": 1700000011,
+            "content": "@Other @All 请看下",
+            "content_data": other_data,
+        },
+        seq=10,
+        account_id="acc1",
+        owner_user_id=owner_id,
+    )
+    assert ev_other_at["flags"]["atMe"] is False

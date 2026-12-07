@@ -66,6 +66,79 @@ def extract_attachments(msg_type: int, content_data: dict[str, Any] | None) -> l
     return []
 
 
+def _decode_at_property_user_id(prop: Any) -> str:
+    """Decode `userId` from a Feishu RichText `AT` element property (dict or protobuf bytes)."""
+    if isinstance(prop, dict):
+        return str(prop.get("userId") or prop.get("user_id") or "").strip()
+    if not isinstance(prop, (bytes, bytearray)) or not prop:
+        return ""
+    try:
+        from larkx.proto import proto_pb2 as P  # type: ignore
+
+        return str(P.AtProperty.FromString(bytes(prop)).userId or "").strip()
+    except Exception:
+        pass
+    # Dependency-free fallback: decode protobuf field 1 (wire type 2 = length-delimited UTF-8 string)
+    data = bytes(prop)
+    idx = 0
+    n = len(data)
+    while idx < n:
+        key = data[idx]
+        idx += 1
+        field_num = key >> 3
+        wire_type = key & 0x07
+        if wire_type == 2:
+            # Read varint length
+            length = 0
+            shift = 0
+            while idx < n:
+                b = data[idx]
+                idx += 1
+                length |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            end = idx + length
+            if end > n:
+                break
+            if field_num == 1:
+                return data[idx:end].decode("utf-8", errors="ignore").strip()
+            idx = end
+        elif wire_type == 0:
+            while idx < n and (data[idx] & 0x80):
+                idx += 1
+            idx += 1
+        else:
+            break
+    return ""
+
+
+def extract_mentioned_user_ids(content_data: dict[str, Any] | None) -> list[str]:
+    """Extract explicitly @-mentioned userIds from decoded Feishu RichText content."""
+    if not isinstance(content_data, dict):
+        return []
+    rich_text = content_data.get("richText")
+    if not isinstance(rich_text, dict):
+        return []
+    elements = rich_text.get("elements")
+    if not isinstance(elements, dict):
+        return []
+    dictionary = elements.get("dictionary")
+    if not isinstance(dictionary, dict):
+        return []
+    user_ids: list[str] = []
+    for elem in dictionary.values():
+        if not isinstance(elem, dict):
+            continue
+        tag = elem.get("tag")
+        if tag not in (5, "5", "AT"):
+            continue
+        uid = _decode_at_property_user_id(elem.get("property"))
+        if uid and uid.lower() != "all" and uid not in user_ids:
+            user_ids.append(uid)
+    return user_ids
+
+
 def resolve_chat_type(raw_chat_type: Any, *, is_self_chat: bool, is_thread_chat: bool) -> str:
     if is_self_chat:
         return "self"
@@ -112,6 +185,10 @@ def normalize_inbound_message(
     msg_type_name = str(raw.get("msg_type_name") or "UNKNOWN").lower()
     content_data = raw.get("content_data") if isinstance(raw.get("content_data"), dict) else None
     attachments = extract_attachments(msg_type_num, content_data)
+    mentioned_user_ids = extract_mentioned_user_ids(content_data)
+    is_at_me = bool(raw.get("at_me")) or bool(
+        owner_user_id and str(owner_user_id) in mentioned_user_ids
+    )
     ts_ms = normalize_timestamp_ms(raw.get("create_time"))
 
     msg_obj: dict[str, Any] = {
@@ -156,7 +233,7 @@ def normalize_inbound_message(
             "isSelfChat": bool(is_self_chat),
         },
         "flags": {
-            "atMe": bool(raw.get("at_me")),
+            "atMe": is_at_me,
             "isGatewayEcho": bool(is_gateway_echo),
         },
     }
