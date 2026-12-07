@@ -1,5 +1,7 @@
 import type {
+  ChannelGatewayPort,
   ChatEventObserver,
+  ContextMessageItem,
   InboundMessageEvent,
   PolicyEngine,
 } from "agent-framework-acp/presets/chat-proxy";
@@ -16,6 +18,10 @@ export interface ChatStreamObserverOptions {
   tasks: TaskStore;
   taskRunner: TaskRunner;
   ingestion: IngestionPipeline;
+  /** Optional channel gateway used to fetch preceding messages / quoted parents for pronoun disambiguation. */
+  gateway?: Pick<ChannelGatewayPort, "queryContext">;
+  /** Max preceding messages fetched from chat history when flushing a batch (default 12; 0 disables lookback). */
+  contextLookbackLimit?: number;
   /** Explicit allowlist of chatIds for passive observation (empty => self-chat + bound task threads only). */
   watchChatIds?: string[];
   /** If true, silently watch internal 1v1 DMs (`chatType === "p2p"` and `!isExternal`) to capture candidate tasks/memories into Owner Inbox without replying to the sender. */
@@ -33,13 +39,32 @@ const CR_APPROVED_RE = /\b(?:lgtm|approved|ship it)\b|批准|审批通过|已\s*
 const CR_CHANGES_RE = /修改意见|改一下|没判空|边界条件|request changes|please fix|建议修改/i;
 const COMPLETED_RE = /\b(?:merged|resolved|done)\b|已合并|已合|已修复|已发|搞定了|已完成/i;
 
+interface PendingChatMessage {
+  msgId: string;
+  sender: string;
+  text: string;
+  tsMs: number;
+  parentId?: string;
+  rootId?: string;
+}
+
 interface PendingChatBucket {
   chatId: string;
   anchor: string;
   ring: VisibilityRing;
   threadRef: string;
-  messages: Array<{ msgId: string; sender: string; text: string; tsMs: number }>;
+  messages: PendingChatMessage[];
   timer?: ReturnType<typeof setTimeout>;
+}
+
+function formatShortTs(tsMs: number): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
+  const d = new Date(tsMs);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}`;
 }
 
 /**
@@ -53,12 +78,14 @@ interface PendingChatBucket {
 export class ChatStreamIngestionObserver {
   private readonly watchSet: Set<string>;
   private readonly batchDebounceMs: number;
+  private readonly contextLookbackLimit: number;
   private readonly buckets = new Map<string, PendingChatBucket>();
   private readonly seenUrls = new Map<string, number>();
 
   constructor(private readonly opts: ChatStreamObserverOptions) {
     this.watchSet = new Set((opts.watchChatIds ?? []).map((s) => s.trim()).filter(Boolean));
     this.batchDebounceMs = opts.batchDebounceMs ?? 20_000;
+    this.contextLookbackLimit = Math.max(0, opts.contextLookbackLimit ?? 12);
   }
 
   asObserver(): ChatEventObserver {
@@ -80,12 +107,16 @@ export class ChatStreamIngestionObserver {
     if (parseManualCommand(text)) return;
 
     const chatId = event.message.chatId;
-    const threadKey = event.message.rootId || event.message.anchor || "main";
+    const anchor = event.message.anchor || "main";
+    const threadKey = event.message.rootId || anchor;
     const threadRef = `${chatId}:${threadKey}`;
     const sourceRef = `msg:${chatId}:${event.message.msgId}`;
 
     // 1. Real-time thread wakeup for any active Task bound to this thread (0 debounce!)
     await this.checkThreadWakeup(event, threadRef, text);
+    if (anchor !== threadKey) {
+      await this.checkThreadWakeup(event, `${chatId}:${anchor}`, text);
+    }
 
     // 2. Check chat allowlist for passive ingestion
     if (!this.isChatWatched(event)) return;
@@ -108,11 +139,11 @@ export class ChatStreamIngestionObserver {
       }
     }
 
-    // 4. Coalesce conversation burst for background extraction
-    const bucketKey = `${chatId}:${threadKey}`;
+    // 4. Coalesce conversation burst by actual conversation anchor (so quote-replies inside main stay with main context)
+    const bucketKey = `${chatId}:${anchor}`;
     let bucket = this.buckets.get(bucketKey);
     if (!bucket) {
-      bucket = { chatId, anchor: threadKey, ring, threadRef, messages: [] };
+      bucket = { chatId, anchor, ring, threadRef: `${chatId}:${anchor}`, messages: [] };
       this.buckets.set(bucketKey, bucket);
     }
     bucket.messages.push({
@@ -120,6 +151,8 @@ export class ChatStreamIngestionObserver {
       sender: event.sender.name || event.sender.id,
       text,
       tsMs: event.eventTimeMs,
+      parentId: event.message.parentId,
+      rootId: event.message.rootId,
     });
 
     if (bucket.timer) clearTimeout(bucket.timer);
@@ -235,6 +268,110 @@ export class ChatStreamIngestionObserver {
     }
   }
 
+  private async buildConversationPayload(bucket: PendingChatBucket): Promise<string> {
+    const newLines = bucket.messages.map((m) => {
+      const replyTag = m.parentId ? ` (replying to msgId=${m.parentId})` : "";
+      return `${m.sender}${replyTag}: ${m.text}`;
+    });
+
+    const queryContext = this.opts.gateway?.queryContext?.bind(this.opts.gateway);
+    if (!queryContext || this.contextLookbackLimit <= 0) {
+      return newLines.join("\n");
+    }
+
+    const batchIds = new Set(bucket.messages.map((m) => m.msgId));
+    const quotedIds = new Set<string>();
+    for (const m of bucket.messages) {
+      if (m.parentId && !batchIds.has(m.parentId)) quotedIds.add(m.parentId);
+      if (bucket.anchor === "main" && m.rootId && !batchIds.has(m.rootId)) {
+        quotedIds.add(m.rootId);
+      }
+    }
+
+    let historyItems: ContextMessageItem[] = [];
+    try {
+      const page = await queryContext({
+        chatId: bucket.chatId,
+        anchor: bucket.anchor,
+        limit: Math.min(50, this.contextLookbackLimit + bucket.messages.length + 4),
+      });
+      const lastBatchTs = bucket.messages.reduce(
+        (acc, m) => (m.tsMs > acc ? m.tsMs : acc),
+        0
+      );
+      historyItems = (page.messages ?? [])
+        .filter((m) => {
+          if (!m.msgId || batchIds.has(m.msgId)) return false;
+          if (!String(m.text ?? "").trim()) return false;
+          if (lastBatchTs > 0 && m.timestampMs > lastBatchTs) return false;
+          return true;
+        })
+        .sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0))
+        .slice(-this.contextLookbackLimit);
+    } catch {
+      // Best-effort history enrichment; never block ingestion on gateway query error
+    }
+
+    const historyIds = new Set(historyItems.map((m) => m.msgId));
+    const extraQuoted: ContextMessageItem[] = [];
+    let fetchedQuoted = 0;
+    for (const refId of quotedIds) {
+      if (historyIds.has(refId) || fetchedQuoted >= 3) continue;
+      fetchedQuoted += 1;
+      try {
+        const page = await queryContext({
+          chatId: bucket.chatId,
+          messageId: refId,
+          limit: 1,
+        });
+        const hit = page.messages?.[0];
+        if (hit && String(hit.text ?? "").trim()) {
+          extraQuoted.push(hit);
+        }
+      } catch {
+        // Best-effort quoted message lookup
+      }
+    }
+
+    if (historyItems.length === 0 && extraQuoted.length === 0) {
+      return newLines.join("\n");
+    }
+
+    const formatCtxLine = (m: ContextMessageItem): string => {
+      const ts = formatShortTs(m.timestampMs);
+      const who = m.senderName || m.senderId || "unknown";
+      const idTag = quotedIds.has(m.msgId) ? ` msgId=${m.msgId}` : "";
+      const prefix = ts ? `[${ts}${idTag}] ` : idTag ? `[${idTag.trim()}] ` : "";
+      const snippet = String(m.text ?? "").trim().replace(/\s+/g, " ").slice(0, 400);
+      return `${prefix}${who}: ${snippet}`;
+    };
+
+    const sections: string[] = [];
+    if (historyItems.length > 0) {
+      sections.push(
+        [
+          "[Recent Conversation Context — reference ONLY to resolve pronouns/references; do NOT re-extract old unrelated tasks]",
+          ...historyItems.map(formatCtxLine),
+        ].join("\n")
+      );
+    }
+    if (extraQuoted.length > 0) {
+      sections.push(
+        [
+          "[Quoted Message(s) Referenced Below]",
+          ...extraQuoted.map(formatCtxLine),
+        ].join("\n")
+      );
+    }
+    sections.push(
+      [
+        "[New Messages — extract durable memories/tasks ONLY from here, using the context above to make titles and details concrete]",
+        ...newLines,
+      ].join("\n")
+    );
+    return sections.join("\n\n");
+  }
+
   private async flushBucket(bucketKey: string): Promise<void> {
     const bucket = this.buckets.get(bucketKey);
     if (!bucket) return;
@@ -244,7 +381,7 @@ export class ChatStreamIngestionObserver {
 
     const firstId = bucket.messages[0]!.msgId;
     const lastId = bucket.messages[bucket.messages.length - 1]!.msgId;
-    const combined = bucket.messages.map((m) => `${m.sender}: ${m.text}`).join("\n");
+    const combined = await this.buildConversationPayload(bucket);
 
     try {
       const report = await this.opts.ingestion.ingest({

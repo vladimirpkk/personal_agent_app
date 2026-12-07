@@ -388,6 +388,7 @@ export class PersonalAgentApp {
       tasks: this.tasks,
       taskRunner: this.taskRunner,
       ingestion: this.ingestion,
+      gateway: this.gateway,
       watchChatIds: cogCfg.watchChatIds,
       watchInternalDms: cogCfg.watchInternalDms,
       batchDebounceMs: cogCfg.chatIngestDebounceMs,

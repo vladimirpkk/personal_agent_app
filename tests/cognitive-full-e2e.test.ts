@@ -12,7 +12,9 @@ import type {
   TurnInputEnvelope,
 } from "agent-framework-acp/kernel";
 import { buildAccessScope, parseTaskPolicyYaml } from "agent-framework-acp/presets/cognitive-memory";
+import { PolicyEngine, type ContextMessageItem, type InboundMessageEvent } from "agent-framework-acp/presets/chat-proxy";
 import { PersonalAgentApp } from "../src/app.js";
+import { ChatStreamIngestionObserver } from "../src/ingestion/chat-stream-observer.js";
 
 class FullE2EMockAcp implements AcpBackend {
   turns: AcpTurnInput[] = [];
@@ -305,6 +307,131 @@ rules:
     await app.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("ChatStreamIngestionObserver enriches follow-up bursts with recent chat history and quoted parent messages", async () => {
+  const ingestedPayloads: string[] = [];
+  const now = Date.now();
+  const earlierMessages: ContextMessageItem[] = [
+    {
+      msgId: "m_prev_1",
+      senderId: "u_alice",
+      senderName: "Alice",
+      timestampMs: now - 2 * 60 * 60_000,
+      text: "@Bob 新同事今天入职",
+    },
+    {
+      msgId: "m_prev_2",
+      senderId: "u_alice",
+      senderName: "Alice",
+      timestampMs: now - 2 * 60 * 60_000 + 5_000,
+      text: "可以帮忙开通后台 QA 和知识库权限吗",
+    },
+  ];
+  const olderQuoted: ContextMessageItem = {
+    msgId: "m_quoted_old",
+    senderId: "u_alice",
+    senderName: "Alice",
+    timestampMs: now - 24 * 60 * 60_000,
+    text: "工单 #402 需要审批开通权限",
+  };
+
+  const policy = new PolicyEngine({
+    ownerIds: ["u_owner"],
+    modeDefaults: {},
+    rules: [],
+  });
+
+  const observer = new ChatStreamIngestionObserver({
+    policy,
+    tasks: {
+      findActiveByThreadRef: () => [],
+      isSourceIgnored: () => false,
+    } as never,
+    taskRunner: {
+      dispatchEvent: async () => [],
+    } as never,
+    ingestion: {
+      ingest: async (input: { text: string }) => {
+        ingestedPayloads.push(input.text);
+        return {
+          sourceId: "s1",
+          ring: "chat_local:dm_alice",
+          memoriesAdded: [],
+          memoriesSuperseded: [],
+          memoriesRetracted: [],
+          tasksCreated: [],
+          inboxCreated: [],
+        };
+      },
+    } as never,
+    gateway: {
+      queryContext: async (q) => {
+        if (q.messageId === "m_quoted_old") {
+          return { messages: [olderQuoted], complete: true };
+        }
+        return { messages: earlierMessages, complete: true };
+      },
+    },
+    watchInternalDms: true,
+    batchDebounceMs: 60_000,
+  });
+
+  const makeDm = (
+    msgId: string,
+    senderId: string,
+    senderName: string,
+    content: string,
+    extra: { parentId?: string; rootId?: string } = {}
+  ): InboundMessageEvent => ({
+    type: "message.received",
+    seq: 1,
+    traceId: `tr_${msgId}`,
+    source: "live",
+    accountId: "acc1",
+    eventTimeMs: now,
+    message: {
+      msgId,
+      chatId: "dm_alice",
+      chatType: "p2p",
+      scope: "chat",
+      anchor: "main",
+      parentId: extra.parentId,
+      rootId: extra.rootId,
+      msgType: "text",
+      content,
+    },
+    sender: {
+      id: senderId,
+      name: senderName,
+      isSelfAccount: senderId === "u_owner",
+      isBot: false,
+      isExternal: false,
+    },
+    conversation: { name: "Alice", isExternal: false, isSelfChat: false },
+    flags: { atMe: false, isGatewayEcho: false },
+  });
+
+  // Quote-reply inside main DM + immediate owner reply MUST coalesce into ONE bucket with history + quoted lookup
+  await observer.handleEvent(
+    makeDm("m_new_1", "u_alice", "Alice", "这个辛苦帮忙开一下～", {
+      parentId: "m_quoted_old",
+      rootId: "m_quoted_old",
+    })
+  );
+  await observer.handleEvent(makeDm("m_new_2", "u_owner", "Owner", "来了，马上处理"));
+  await observer.flushAll();
+  observer.stop();
+
+  assert.equal(ingestedPayloads.length, 1);
+  const payload = ingestedPayloads[0]!;
+  assert.match(payload, /\[Recent Conversation Context/);
+  assert.match(payload, /可以帮忙开通后台 QA 和知识库权限吗/);
+  assert.match(payload, /\[Quoted Message\(s\) Referenced Below\]/);
+  assert.match(payload, /工单 #402 需要审批开通权限/);
+  assert.match(payload, /\[New Messages/);
+  assert.match(payload, /Alice \(replying to msgId=m_quoted_old\): 这个辛苦帮忙开一下～/);
+  assert.match(payload, /Owner: 来了，马上处理/);
 });
 
 async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {
