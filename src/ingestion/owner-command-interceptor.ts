@@ -66,6 +66,7 @@ export function createOwnerCognitiveCommandInterceptor(
         chatId,
         anchor: event.message.anchor,
         quoteId: event.message.msgId,
+        format: "markdown",
         text: replyText,
         idempotencyKey: `cog_cmd_${event.message.msgId}`,
       });
