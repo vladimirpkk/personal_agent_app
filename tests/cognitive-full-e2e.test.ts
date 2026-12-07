@@ -463,6 +463,195 @@ test("ChatStreamIngestionObserver enriches follow-up bursts with recent chat his
   assert.match((updatedTaskLog as { id: string; detail: string }).detail, /Owner: 我看一下/);
 });
 
+test("End-to-end Bugfix Chain: DM ask -> approve -> cross-chat CR topic + topicPresence -> LGTM -> Merge -> 1-click Follow-up Draft to original requester", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cr-loop-"));
+  let runtimeRef!: PersonalAgentApp;
+
+  const acp: AcpBackend = {
+    async ensureSession(args) {
+      return {
+        workerId: args.session.agent,
+        sessionKey: args.session.sessionKey,
+        sessionUuid: args.sessionUuid,
+        acpSessionId: `acp_${args.sessionUuid.slice(0, 8)}`,
+        resumed: false,
+        rebuilt: false,
+      };
+    },
+    async runTurn(input) {
+      if (input.session.agent === "codex-extractor") {
+        return { stopReason: "end_turn", assistantText: "{}", cancelled: false };
+      }
+      if (input.session.metadata?.strategy === "agent_workflow") {
+        // 1. Verify unallowlisted target_chat_id is blocked
+        const badRes = await runtimeRef.runtime.mcpHub.invokeTool(
+          input.handle.sessionUuid,
+          "send_message",
+          { target_chat_id: "oc_unauthorized", text: "nope" }
+        );
+        assert.equal(badRes.isError, true);
+        assert.match(badRes.content[0]?.text ?? "", /target_chat_not_allowed/);
+
+        // 2. Open a NEW top-level CR topic in allowlisted CR group (oc_rd)
+        const crRes = await runtimeRef.runtime.mcpHub.invokeTool(
+          input.handle.sessionUuid,
+          "send_message",
+          {
+            target_chat_id: "oc_rd",
+            reply_mode: "plain",
+            text: "请 @Reviewer 帮忙深度 CR：https://code.example.com/mr/909",
+            mentions: [{ user_id: "ou_reviewer", name: "Reviewer" }],
+          }
+        );
+        assert.equal(crRes.isError, undefined);
+        return {
+          stopReason: "end_turn",
+          assistantText: "已修复并在研发群新开 CR 话题，MR：https://code.example.com/mr/909",
+          cancelled: false,
+        };
+      }
+      return { stopReason: "end_turn", assistantText: "ok", cancelled: false };
+    },
+    async shutdown() {},
+  };
+
+  const taskPolicy = parseTaskPolicyYaml(`
+defaultStrategyChain: [ask_owner, human_only]
+rules:
+  - name: bug_auto
+    match:
+      categories: [knowledge_bug]
+    strategyChain: [agent_workflow, human_only]
+`);
+
+  const app = new PersonalAgentApp({
+    dbPath: ":memory:",
+    acpBackend: acp,
+    gatewayMode: "local-dev",
+    interactiveWindowMs: 20,
+    observationDebounceMs: 30,
+    policy: {
+      ownerIds: ["ou_owner"],
+      scopes: {
+        copa_rd_groups: ["oc_rd"],
+      },
+      modeDefaults: {
+        interactive: {
+          agent: "codex",
+          profile: "collab_ro",
+          stealth: false,
+          requireReply: false,
+          ports: ["direct_reply"],
+          memoryScopes: ["shared"],
+        },
+      },
+      rules: [
+        {
+          name: "rd_group_mention",
+          who: ["*"],
+          where: ["#copa_rd_groups"],
+          trigger: "mention_only",
+          mode: "interactive",
+          agent: "codex",
+          profile: "collab_ro",
+          ports: ["direct_reply"],
+          memoryScopes: ["shared"],
+        },
+      ],
+    },
+    cognitive: {
+      wikiDir: path.join(tmpDir, "wiki"),
+      extractorWorkerId: "codex-extractor",
+      taskWorkerId: "codex",
+      taskPolicy,
+      watchChatIds: ["oc_rd"],
+      chatIngestDebounceMs: 25,
+    },
+  });
+  runtimeRef = app;
+
+  try {
+    const { consoleUrl } = await app.start();
+    const gw = app.localDevGateway!;
+    const ownerScope = buildAccessScope({ audience: "owner_dm", chatId: "dm_requester_wang" });
+
+    // 1. Colleague asks in DM -> triage creates task + 3-option approval card
+    const triageRes = await fetch(`${consoleUrl}/api/cognitive/tasks/triage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        exit: "create_and_ask_approval",
+        title: "修复优惠券查询超时 Bug",
+        detail: "同事小王私聊反馈优惠券查询 504，已定位为空指针",
+        findingsSummary: "根因：优惠券查询接口空指针；拟修复并提 MR 到研发群 CR",
+        category: "knowledge_bug",
+        priority: "p1",
+        chatId: "dm_requester_wang",
+        threadRef: "dm_requester_wang:main",
+        sourceRef: "msg:dm_requester_wang:m1",
+        ring: "chat_local:dm_requester_wang",
+      }),
+    });
+    assert.equal(triageRes.status, 200);
+    const { task: createdTask } = (await triageRes.json()) as { task: { id: string } };
+    const approvalCard = app.inbox
+      .list({ status: "pending", parentTaskId: createdTask.id }, ownerScope)
+      .find((i) => i.kind === "ask_decision");
+    assert.ok(approvalCard, "Expected pending ask_decision approval Inbox card");
+
+    // 2. Owner approves Agent dev via card callback
+    await app.ownerBot.handleRawCardCallback({
+      action: { value: { kind: "inbox.resolve", inboxId: approvalCard.id, chosenOptionId: "agent_workflow" } },
+    });
+    await waitFor(() => {
+      const t = app.tasks.get(createdTask.id, ownerScope);
+      return Boolean(t && t.status === "waiting_external" && typeof t.artifacts.crThreadRef === "string");
+    });
+
+    const runningTask = app.tasks.get(createdTask.id, ownerScope)!;
+    const crThreadRef = String(runningTask.artifacts.crThreadRef);
+    const [crChatId, crMsgId] = crThreadRef.split(":");
+    assert.equal(crChatId, "oc_rd");
+    assert.ok(crMsgId && crMsgId.length > 0);
+    assert.equal(runningTask.threadRef, crThreadRef, "Task threadRef must rebind to the new CR topic");
+    assert.equal(runningTask.artifacts.originChatId, "dm_requester_wang");
+    assert.equal(
+      app.orchestrator.chatStore.hasTopicPresence("default", "oc_rd", crMsgId),
+      true,
+      "topicPresence must be activated on the new CR topic"
+    );
+
+    // 3. Reviewer replies LGTM inside the new CR topic -> wakes task -> creates merge_ready Inbox card
+    await gw.injectInbound({
+      chatId: "oc_rd",
+      chatType: "group",
+      anchor: crMsgId,
+      senderId: "ou_reviewer",
+      senderName: "Reviewer",
+      content: "看了 MR，LGTM 可以合了",
+    });
+    const mergeInbox = app.inbox
+      .list({ status: "pending", parentTaskId: createdTask.id }, ownerScope)
+      .find((i) => i.kind === "merge_ready");
+    assert.ok(mergeInbox, "Expected merge_ready Inbox card after LGTM in CR topic");
+
+    // 4. Owner clicks Merged -> closes task AND creates 1-click follow-up draft addressed to original DM requester!
+    await app.ownerBot.handleRawCardCallback({
+      action: { value: { kind: "inbox.resolve", inboxId: mergeInbox.id, chosenOptionId: "merged" } },
+    });
+    assert.equal(app.tasks.get(createdTask.id, ownerScope)?.status, "done");
+
+    const pendingDrafts = app.orchestrator.chatStore.listDrafts("pending");
+    const followUp = pendingDrafts.find((d) => d.chatId === "dm_requester_wang");
+    assert.ok(followUp, "Expected 1-click follow-up draft back to original requester DM");
+    assert.match(followUp.text, /修复优惠券查询超时 Bug/);
+    assert.match(followUp.text, /https:\/\/code\.example\.com\/mr\/909/);
+  } finally {
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {

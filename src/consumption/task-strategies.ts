@@ -26,6 +26,19 @@ export interface AgentStrategyOptions {
   lane?: string;
   gateway?: ChannelGatewayPort;
   ownerNotify?: OwnerNotifyPort;
+  tasks?: TaskStore;
+  /** Allowlisted internal CR group chatIds (e.g. R&D CR group) where `agent_workflow` may open a new top-level CR topic. */
+  crGroupChatIds?: string[];
+  /** Called when `agent_workflow` opens a new top-level topic so `topicPresence` is activated for follow-up CR replies. */
+  onTopicCreated?: (chatId: string, msgId: string) => void;
+  /** Called on merge/completion when the task originated in another chat so Owner gets a 1-click closing reply draft for the original requester. */
+  onCreateFollowUpDraft?: (args: {
+    chatId: string;
+    anchor: string;
+    text: string;
+    reason: string;
+    traceId: string;
+  }) => Promise<void> | void;
   onTaskCompleted?: (task: TaskRecord, summary: string) => Promise<void> | void;
 }
 
@@ -104,25 +117,50 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
     defaultExecutor: "agent",
     async execute(task) {
       const sessionKey = `task_exec:${task.id}`;
-      const chatId = task.chatId;
-      const anchor =
+      const originChatId =
+        typeof task.artifacts.originChatId === "string" && task.artifacts.originChatId
+          ? task.artifacts.originChatId
+          : task.chatId;
+      const originThreadRef =
+        typeof task.artifacts.originThreadRef === "string" && task.artifacts.originThreadRef
+          ? task.artifacts.originThreadRef
+          : task.threadRef;
+      const crTargets = (opts.crGroupChatIds ?? []).map((s) => s.trim()).filter(Boolean);
+      const primaryCrGroup = crTargets[0];
+      const allowedTargetSet = new Set<string>([
+        ...(originChatId ? [originChatId] : []),
+        ...crTargets,
+      ]);
+      const defaultAnchor =
         task.threadRef && task.threadRef.includes(":")
           ? task.threadRef.slice(task.threadRef.indexOf(":") + 1) || "main"
           : "main";
       let sentToChatCount = 0;
+      let createdCrThreadRef: string | undefined =
+        typeof task.artifacts.crThreadRef === "string" ? task.artifacts.crThreadRef : undefined;
 
       const tools: SessionTool[] = [];
-      if (opts.gateway && chatId) {
+      if (opts.gateway && allowedTargetSet.size > 0) {
         const gw = opts.gateway;
         tools.push({
           definition: {
             name: "send_message",
-            description:
-              "Post your progress or MR / test report back to the original authorized chat/thread. Supports real @mentions via `mentions`.",
+            description: primaryCrGroup
+              ? `Send a message to the current task chat OR open a new top-level CR topic in the authorized R&D CR group (target_chat_id="${primaryCrGroup}", reply_mode="plain"). Supports real @mentions via \`mentions\`.`
+              : "Post your progress or MR / test report back to the original authorized chat/thread. Supports real @mentions via `mentions`.",
             inputSchema: {
               type: "object",
               properties: {
                 text: { type: "string", description: "Message text to send." },
+                target_chat_id: {
+                  type: "string",
+                  description: `Optional target chatId (allowed: ${[...allowedTargetSet].join(", ")}). Pass "${primaryCrGroup ?? originChatId ?? ""}" with reply_mode="plain" to open a new CR topic.`,
+                },
+                reply_mode: {
+                  type: "string",
+                  enum: ["plain", "thread"],
+                  description: "Use 'plain' to create a new top-level topic in the CR group, or 'thread' to reply inside an existing thread.",
+                },
                 mentions: {
                   type: "array",
                   items: {
@@ -141,6 +179,35 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
           handler: async (args) => {
             const text = typeof args.text === "string" ? args.text.trim() : "";
             if (!text) return mcpError("text_required");
+            const requestedTarget =
+              typeof args.target_chat_id === "string" && args.target_chat_id.trim()
+                ? args.target_chat_id.trim()
+                : undefined;
+            const destChatId = requestedTarget ?? originChatId ?? primaryCrGroup;
+            if (!destChatId || !allowedTargetSet.has(destChatId)) {
+              return mcpError(`target_chat_not_allowed:${destChatId ?? "none"}`);
+            }
+            const isCrGroup = crTargets.includes(destChatId);
+            const isCrossChat = Boolean(originChatId && destChatId !== originChatId);
+            const existingCrAnchor =
+              createdCrThreadRef && createdCrThreadRef.startsWith(`${destChatId}:`)
+                ? createdCrThreadRef.slice(destChatId.length + 1)
+                : "";
+            const replyMode: "plain" | "thread" =
+              args.reply_mode === "plain"
+                ? "plain"
+                : existingCrAnchor
+                  ? "thread"
+                  : isCrossChat
+                    ? "plain"
+                    : args.reply_mode === "thread"
+                      ? "thread"
+                      : defaultAnchor !== "main"
+                        ? "thread"
+                        : "plain";
+            const destAnchor =
+              replyMode === "plain" ? "main" : existingCrAnchor || defaultAnchor;
+
             const rawMentions = Array.isArray(args.mentions) ? args.mentions : [];
             const mentions = rawMentions
               .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
@@ -151,17 +218,33 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
               .filter((m) => m.userId.length > 0);
             sentToChatCount += 1;
             const res = await gw.sendMessage({
-              chatId,
-              anchor,
-              replyMode: anchor !== "main" ? "thread" : "plain",
+              chatId: destChatId,
+              anchor: destAnchor,
+              replyMode,
               format: resolveOutboundFormat(text),
               text,
               mentions: mentions.length > 0 ? mentions : undefined,
               idempotencyKey: `task:${task.id}:send:${sentToChatCount}`,
               markAgentSent: true,
             });
+            if (res.delivered && res.msgId && replyMode === "plain" && isCrGroup) {
+              opts.onTopicCreated?.(destChatId, res.msgId);
+              createdCrThreadRef = `${destChatId}:${res.msgId}`;
+              opts.tasks?.update(task.id, {
+                threadRef: createdCrThreadRef,
+                artifactsMerge: {
+                  originChatId,
+                  originThreadRef,
+                  crThreadRef: createdCrThreadRef,
+                },
+                logEntry: {
+                  event: "cr_topic_opened",
+                  detail: `Opened CR topic ${createdCrThreadRef}`,
+                },
+              });
+            }
             return res.delivered
-              ? mcpOkJson({ ok: true, msgId: res.msgId })
+              ? mcpOkJson({ ok: true, msgId: res.msgId, chatId: destChatId })
               : mcpError(res.errorCode ?? "send_failed");
           },
         });
@@ -169,22 +252,35 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
           tools.push({
             definition: {
               name: "list_chat_members",
-              description: "Look up member user_ids in the original chat for @mentions.",
+              description: `Look up member user_ids for @mentions in allowed chats (${[...allowedTargetSet].join(", ")}).`,
               inputSchema: {
                 type: "object",
                 properties: {
+                  chat_id: {
+                    type: "string",
+                    description: `Optional target chatId (allowed: ${[...allowedTargetSet].join(", ")}).`,
+                  },
                   query: { type: "string" },
                   limit: { type: "number" },
                 },
               },
             },
             handler: async (args) => {
+              const reqChat =
+                typeof args.chat_id === "string" && args.chat_id.trim()
+                  ? args.chat_id.trim()
+                  : undefined;
+              const lookupChatId =
+                reqChat && allowedTargetSet.has(reqChat)
+                  ? reqChat
+                  : primaryCrGroup ?? originChatId;
+              if (!lookupChatId) return mcpError("chat_id_required");
               const members = await gw.listChatMembers!(
-                chatId,
+                lookupChatId,
                 typeof args.query === "string" ? args.query : undefined,
                 typeof args.limit === "number" ? args.limit : 20
               );
-              return mcpOkJson({ members });
+              return mcpOkJson({ chatId: lookupChatId, members });
             },
           });
         }
@@ -199,21 +295,27 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
             text: [
               "You are executing an Owner-approved background engineering work task.",
               "Safety rules: use an isolated git worktree + feature branch; NEVER push to default branches; NEVER auto-merge; run relevant unit tests (and isolated test-host E2E if applicable); create the MR and report root cause, test evidence, and MR URL concisely.",
-              tools.length > 0
-                ? "When your MR and verification are ready, call `send_message` (and `list_chat_members` for real @mentions if reviewers are specified) to sync the result back to the original chat thread."
-                : "",
+              primaryCrGroup
+                ? createdCrThreadRef
+                  ? `CR follow-up workflow: an active CR topic already exists (${createdCrThreadRef}). After addressing reviewer feedback and pushing updates, reply inside that existing CR topic using \`send_message(target_chat_id="${primaryCrGroup}", reply_mode="thread", mentions=...)\` — do NOT open a duplicate CR topic.`
+                  : `CR workflow: after tests pass and the MR is created, call \`list_chat_members(chat_id="${primaryCrGroup}")\` to fetch reviewer user_ids and call \`send_message(target_chat_id="${primaryCrGroup}", reply_mode="plain", mentions=...)\` to open a dedicated CR topic in the R&D CR group (unless the task is already in an active CR thread in that group, in which case reply in that thread). Do NOT send a premature "all done" message to the original requester before CR & merge complete.`
+                : tools.length > 0
+                  ? "When your MR and verification are ready, call `send_message` (and `list_chat_members` for real @mentions if reviewers are specified) to sync the result back to the original chat thread."
+                  : "",
               "If you determine this task cannot be completed safely or lacks required info, explicitly start your reply with `CANNOT_DO:` followed by your partial findings.",
             ]
               .filter(Boolean)
               .join("\n"),
             mode: "append",
           },
-          metadata: { taskId: task.id, strategy: "agent_workflow", chatId },
+          metadata: { taskId: task.id, strategy: "agent_workflow", chatId: originChatId },
         },
         prompt: [
           `Task: ${task.title}`,
           `Category: ${task.category} | Priority: ${task.priority}`,
           task.project ? `Project/Repo: ${task.project}` : "",
+          originChatId ? `Origin Chat: ${originChatId}` : "",
+          primaryCrGroup ? `Authorized CR Group: ${primaryCrGroup}` : "",
           task.detail ? `Details:\n${task.detail}` : "",
           Object.keys(task.artifacts).length > 0
             ? `Prior Artifacts:\n${JSON.stringify(task.artifacts)}`
@@ -255,7 +357,8 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
             title: `后台开发任务已执行完毕：${task.title}`,
             body: [
               mrMatch ? `MR: ${mrMatch[0]}` : "",
-              sentToChatCount > 0 ? `已同步回原会话（${sentToChatCount} 条消息）` : "尚未向原会话发消息，请核对下方摘要：",
+              createdCrThreadRef ? `已在研发群新开 CR 话题: ${createdCrThreadRef}` : "",
+              sentToChatCount > 0 ? `已发出 ${sentToChatCount} 条同步消息` : "尚未向群里发消息，请核对下方摘要：",
               out.slice(0, 600),
             ]
               .filter(Boolean)
@@ -269,6 +372,9 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
         kind: "waiting_external",
         waitReason: "awaiting_cr_or_external_confirmation",
         artifacts: {
+          originChatId,
+          originThreadRef,
+          ...(createdCrThreadRef ? { crThreadRef: createdCrThreadRef } : {}),
           executionSummary: out.slice(0, 1500),
           ...(mrMatch ? { mrUrl: mrMatch[0] } : {}),
         },
@@ -318,6 +424,39 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
             : `Closed via ${event.source}:${event.kind}`;
         if (opts.onTaskCompleted) {
           await opts.onTaskCompleted(task, summary);
+        }
+        // Closing loop: if the bug originated from another requester/chat (different from the CR group),
+        // generate a 1-click Draft Approval card so Owner can reply back to the original requester cleanly!
+        const originChatId =
+          typeof task.artifacts.originChatId === "string" ? task.artifacts.originChatId : "";
+        const crThreadRef =
+          typeof task.artifacts.crThreadRef === "string" ? task.artifacts.crThreadRef : "";
+        const crChatId = crThreadRef.includes(":")
+          ? crThreadRef.slice(0, crThreadRef.indexOf(":"))
+          : "";
+        const originThreadRef =
+          typeof task.artifacts.originThreadRef === "string" ? task.artifacts.originThreadRef : "";
+        const originAnchor =
+          originThreadRef.includes(":")
+            ? originThreadRef.slice(originThreadRef.indexOf(":") + 1) || "main"
+            : "main";
+        const needsFollowUp =
+          Boolean(originChatId && crChatId) &&
+          (originChatId !== crChatId ||
+            (originAnchor !== "main" && originThreadRef !== crThreadRef));
+        if (needsFollowUp && opts.onCreateFollowUpDraft) {
+          const mrUrl = typeof task.artifacts.mrUrl === "string" ? task.artifacts.mrUrl : "";
+          const draftText = [
+            `之前反馈的「${task.title}」已修复完成并通过 CR 合入${mrUrl ? `（MR：${mrUrl}）` : ""}。`,
+            "如果这边有需要同步复测或确认的，随时跟我说～",
+          ].join("");
+          await opts.onCreateFollowUpDraft({
+            chatId: originChatId,
+            anchor: originAnchor,
+            text: draftText,
+            reason: `任务 ${task.id} 已合入关闭，待同步回原提问会话`,
+            traceId: `task_close:${task.id}`,
+          });
         }
         return { kind: "completed", summary };
       }

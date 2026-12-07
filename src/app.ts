@@ -354,6 +354,13 @@ export class PersonalAgentApp {
       this.gateway = this.localDevGateway;
     }
 
+    // Resolve allowlisted internal CR group chatIds from policy scopes (e.g. `copa_rd_groups`)
+    const allowedCrossChatTargetIds = [
+      ...(policyConfig.scopes?.copa_rd_groups ?? []),
+    ]
+      .map((s) => String(s ?? "").trim())
+      .filter(Boolean);
+
     // Register pluggable Consumption B Task Execution Strategies (generic prep + autonomous workflow)
     const taskWorkerId =
       cogCfg.taskWorkerId ??
@@ -372,6 +379,45 @@ export class PersonalAgentApp {
         lane: "autonomous",
         gateway: this.gateway,
         ownerNotify: this.ownerBot,
+        tasks: this.tasks,
+        crGroupChatIds: allowedCrossChatTargetIds,
+        onTopicCreated: (chatId, msgId) => {
+          this.orchestrator?.chatStore.setTopicPresence("default", chatId, msgId, true);
+        },
+        onCreateFollowUpDraft: async ({ chatId, anchor, text, reason, traceId }) => {
+          if (!this.orchestrator) return;
+          const draft = this.orchestrator.chatStore.createDraft({
+            traceId,
+            chatId,
+            anchor,
+            policyRevision: this.policy.getPolicyRevision(),
+            text,
+            reason,
+            ttlMs: 24 * 60 * 60 * 1000,
+          });
+          let chatName = chatId;
+          try {
+            const meta = await this.gateway.getChatMeta?.(chatId);
+            if (meta?.name) chatName = meta.name;
+          } catch {
+            // ignore
+          }
+          const notifyRes = await this.ownerBot.notify({
+            kind: "draft_approval",
+            title: `已合入闭环 · 待回复原提问方 (${chatName})`,
+            body: `${reason}\n\n${text}`,
+            traceId,
+            draftId: draft.draftId,
+            actions: [
+              { id: "approve", label: "直接发送给对方", style: "primary" },
+              { id: "edit", label: "编辑后发送", style: "default" },
+              { id: "reject", label: "暂不发送", style: "danger" },
+            ],
+          });
+          if (notifyRes.cardMsgId) {
+            this.orchestrator.chatStore.setDraftOwnerCard(draft.draftId, notifyRes.cardMsgId);
+          }
+        },
         onTaskCompleted: async (task, summary) => {
           await this.feedbackIngestor.recordTaskOutcome({ task, summary });
         },
@@ -436,6 +482,7 @@ export class PersonalAgentApp {
       permissionEvaluatorFactory:
         permissionMode === "no_permission" ? () => () => "auto_allow" : undefined,
       allowPeerDirectoryAndForward: true,
+      allowedCrossChatTargetIds,
       topicPresenceThreadsOnly: true,
       escalationBroker: this.escalationBroker,
       interceptors: [
