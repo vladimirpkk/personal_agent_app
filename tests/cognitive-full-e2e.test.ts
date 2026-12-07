@@ -646,10 +646,160 @@ rules:
     assert.ok(followUp, "Expected 1-click follow-up draft back to original requester DM");
     assert.match(followUp.text, /修复优惠券查询超时 Bug/);
     assert.match(followUp.text, /https:\/\/code\.example\.com\/mr\/909/);
+
+    // 5. Verify `record_in_progress` exit logs & updates MR without spawning duplicate background workflow, and wakes on LGTM
+    const recRes = await fetch(`${consoleUrl}/api/cognitive/tasks/triage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        exit: "record_in_progress",
+        title: "保留政策日期表格修复",
+        detail: "在独立 worktree 修改 knowledge-search-v2",
+        category: "bugfix",
+        priority: "p1",
+        project: "multi_config",
+        chatId: "oc_rd",
+        threadRef: "oc_rd:topic_policy_1",
+        sourceRef: "msg:oc_rd:topic_policy_1",
+        ring: "chat_local:oc_rd",
+      }),
+    });
+    assert.equal(recRes.status, 200);
+    const { task: inProgTask } = (await recRes.json()) as {
+      task: { id: string; status: string; executor: string; threadRef: string };
+    };
+    assert.equal(inProgTask.status, "in_progress");
+    assert.equal(inProgTask.executor, "agent");
+    assert.equal(inProgTask.threadRef, "oc_rd:topic_policy_1");
+
+    // Update same task with mrUrl -> waiting_external
+    const updRes = await fetch(`${consoleUrl}/api/cognitive/tasks/triage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        exit: "record_in_progress",
+        title: "保留政策日期表格修复",
+        project: "multi_config",
+        chatId: "oc_rd",
+        threadRef: "oc_rd:topic_policy_1",
+        sourceRef: "msg:oc_rd:topic_policy_1",
+        ring: "chat_local:oc_rd",
+        mrUrl: "https://code.example.com/mr/910",
+      }),
+    });
+    assert.equal(updRes.status, 200);
+    const { task: waitCrTask } = (await updRes.json()) as {
+      task: { id: string; status: string; artifacts: Record<string, unknown> };
+    };
+    assert.equal(waitCrTask.id, inProgTask.id, "Must upsert the exact same task");
+    assert.equal(waitCrTask.status, "waiting_external");
+    assert.equal(waitCrTask.artifacts.mrUrl, "https://code.example.com/mr/910");
+
+    // LGTM in that topic wakes it into merge_ready Inbox card
+    await gw.injectInbound({
+      chatId: "oc_rd",
+      chatType: "group",
+      anchor: "topic_policy_1",
+      senderId: "ou_reviewer",
+      senderName: "Reviewer",
+      content: "LGTM 可以合了",
+    });
+    const mergeInbox2 = app.inbox
+      .list({ status: "pending", parentTaskId: inProgTask.id }, ownerScope)
+      .find((i) => i.kind === "merge_ready");
+    assert.ok(mergeInbox2, "Expected merge_ready Inbox card for record_in_progress task after LGTM");
   } finally {
     await app.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("ChatStreamIngestionObserver watches R&D groups ONLY on owner-involved messages/threads", async () => {
+  const ingestedPayloads: string[] = [];
+  const policy = new PolicyEngine({
+    ownerIds: ["u_owner"],
+    modeDefaults: {},
+    rules: [
+      {
+        name: "rd_cmd",
+        who: ["*"],
+        where: ["oc_rd"],
+        trigger: "command:/g",
+        mode: "interactive",
+        agent: "agy",
+        profile: "collab_ro",
+        ports: ["direct_reply"],
+      },
+    ],
+  });
+
+  const observer = new ChatStreamIngestionObserver({
+    policy,
+    tasks: {
+      findActiveByThreadRef: () => [],
+      isSourceIgnored: () => false,
+      listActiveInternal: () => [],
+    } as never,
+    taskRunner: { dispatchEvent: async () => [] } as never,
+    ingestion: {
+      ingest: async (input: { text: string }) => {
+        ingestedPayloads.push(input.text);
+        return { inboxCreated: [] };
+      },
+    } as never,
+    watchChatIds: ["oc_rd"],
+    batchDebounceMs: 60_000,
+  });
+
+  const now = Date.now();
+  const makeGroupMsg = (
+    msgId: string,
+    anchor: string,
+    senderId: string,
+    content: string,
+    atMe: boolean
+  ): InboundMessageEvent => ({
+    type: "message.received",
+    seq: 1,
+    traceId: `tr_${msgId}`,
+    source: "live",
+    accountId: "acc1",
+    eventTimeMs: now,
+    message: {
+      msgId,
+      chatId: "oc_rd",
+      chatType: "group",
+      scope: "topic",
+      anchor,
+      rootId: anchor,
+      msgType: "text",
+      content,
+    },
+    sender: {
+      id: senderId,
+      name: senderId,
+      isSelfAccount: senderId === "u_owner",
+      isBot: false,
+      isExternal: false,
+    },
+    conversation: { name: "RD Group", isExternal: false, isSelfChat: false },
+    flags: { atMe, isGatewayEcho: false },
+  });
+
+  // 1. Unrelated teammate CR chatter (not @me, not owner, no /g) -> MUST BE IGNORED
+  await observer.handleEvent(makeGroupMsg("m_peer", "t_other", "u_peer_a", "@PeerB 请复核 !1038", false));
+  // 2. Colleague /g command -> MUST BE INGESTED
+  await observer.handleEvent(makeGroupMsg("m_cmd", "t_bug_1", "u_peer_b", "/g 看下这个线上 bug", false));
+  // 3. Colleague @me -> MUST BE INGESTED
+  await observer.handleEvent(makeGroupMsg("m_at", "t_bug_2", "u_peer_a", "@Owner 辛苦看下这个表格截断问题", true));
+
+  await observer.flushAll();
+  observer.stop();
+
+  assert.equal(ingestedPayloads.length, 2, "Only owner-involved group threads should be ingested");
+  assert.ok(ingestedPayloads.some((p) => p.includes("看下这个线上 bug")));
+  assert.ok(ingestedPayloads.some((p) => p.includes("表格截断问题")));
+  assert.ok(!ingestedPayloads.some((p) => p.includes("!1038")));
 });
 
 async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {

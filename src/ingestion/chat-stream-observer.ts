@@ -30,6 +30,8 @@ export interface ChatStreamObserverOptions {
   includePolicyGroups?: boolean;
   /** Batch debounce window in ms for aggregating burst chat messages (default 20_000). */
   batchDebounceMs?: number;
+  /** Optional callback to check whether the Owner's agent already has active topicPresence in a group thread. */
+  isTopicActive?: (accountId: string, chatId: string, anchor: string) => boolean;
   /** Callback invoked when background ingestion produces new Inbox cards for Owner. */
   onInboxItemsCreated?: (inboxIds: string[]) => Promise<void> | void;
 }
@@ -123,6 +125,30 @@ export class ChatStreamIngestionObserver {
     // 2. Check chat allowlist for passive ingestion
     if (!this.isChatWatched(event)) return;
     if (this.opts.tasks.isSourceIgnored(sourceRef)) return;
+
+    // 2b. In watched group chats, ONLY passively ingest messages/threads involving Owner
+    // (@me, owner speaking, explicit /g /o command, bound active task, or active topicPresence).
+    // This prevents teammates' unrelated CRs/chatter in an R&D group from spamming Owner's Inbox!
+    const isGroupChat =
+      event.message.chatType === "group" || event.message.chatType === "topic_group";
+    if (isGroupChat) {
+      const ownerIds = this.opts.policy.getConfig().ownerIds ?? [];
+      const isOwnerSender = event.sender.isSelfAccount || ownerIds.includes(event.sender.id);
+      const hasCommand = Boolean(
+        this.opts.policy.extractMatchingCommand(text, Boolean(event.flags.atMe))
+      );
+      const hasBoundTask =
+        this.opts.tasks.findActiveByThreadRef(threadRef).length > 0 ||
+        (anchor !== threadKey &&
+          this.opts.tasks.findActiveByThreadRef(`${chatId}:${anchor}`).length > 0);
+      const hasTopicPresence = Boolean(
+        this.opts.isTopicActive?.(event.accountId, chatId, anchor) ||
+          (threadKey !== anchor && this.opts.isTopicActive?.(event.accountId, chatId, threadKey))
+      );
+      if (!event.flags.atMe && !isOwnerSender && !hasCommand && !hasBoundTask && !hasTopicPresence) {
+        return;
+      }
+    }
 
     const ring: VisibilityRing = event.conversation.isSelfChat
       ? "owner_private"

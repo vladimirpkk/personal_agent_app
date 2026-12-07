@@ -442,15 +442,21 @@ export class PersonalAgentApp {
       return Boolean(resolved);
     });
 
+    const resolvedWatchChatIds = Array.from(
+      new Set([...(cogCfg.watchChatIds ?? []), ...allowedCrossChatTargetIds])
+    );
+
     this.chatStreamObserver = new ChatStreamIngestionObserver({
       policy: this.policy,
       tasks: this.tasks,
       taskRunner: this.taskRunner,
       ingestion: this.ingestion,
       gateway: this.gateway,
-      watchChatIds: cogCfg.watchChatIds,
+      watchChatIds: resolvedWatchChatIds,
       watchInternalDms: cogCfg.watchInternalDms,
       batchDebounceMs: cogCfg.chatIngestDebounceMs,
+      isTopicActive: (accountId, chatId, anchor) =>
+        Boolean(this.orchestrator?.chatStore.hasTopicPresence(accountId, chatId, anchor)),
       onInboxItemsCreated: async (inboxIds) => {
         await this.notifyNewInboxItems(inboxIds);
       },

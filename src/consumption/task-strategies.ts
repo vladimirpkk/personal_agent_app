@@ -483,6 +483,21 @@ export type TriageDecisionInput =
       artifacts?: Record<string, unknown>;
     }
   | {
+      exit: "record_in_progress";
+      title: string;
+      detail?: string;
+      category?: string;
+      priority?: TaskPriority;
+      project?: string;
+      chatId?: string;
+      threadRef?: string;
+      sourceRef?: string;
+      ring: VisibilityRing;
+      mrUrl?: string;
+      status?: "in_progress" | "waiting_external";
+      artifacts?: Record<string, unknown>;
+    }
+  | {
       exit: "create_and_ask_approval";
       title: string;
       detail?: string;
@@ -534,6 +549,53 @@ export async function triageWorkItem(
   if (input.exit === "redirect_no_todo") {
     deps.tasks.markSourceIgnored(input.sourceRef, `redirected_to:${input.redirectedTo}:${input.reason}`);
     return { suppressed: true };
+  }
+
+  if (input.exit === "record_in_progress") {
+    const nextStatus = input.status ?? (input.mrUrl ? "waiting_external" : "in_progress");
+    const existingBound = input.threadRef
+      ? deps.tasks.findActiveByThreadRef(input.threadRef)[0]
+      : undefined;
+    const task =
+      existingBound ??
+      deps.tasks.upsert({
+        title: input.title,
+        detail: input.detail,
+        category: input.category ?? "bugfix",
+        priority: input.priority ?? "p1",
+        project: input.project,
+        executor: "agent",
+        strategy: "agent_workflow",
+        chatId: input.chatId,
+        threadRef: input.threadRef,
+        sourceRef: input.sourceRef,
+        ring: input.ring,
+        artifacts: {
+          ...(input.chatId ? { originChatId: input.chatId } : {}),
+          ...(input.threadRef ? { originThreadRef: input.threadRef } : {}),
+          ...(input.mrUrl ? { mrUrl: input.mrUrl } : {}),
+          ...(input.artifacts ?? {}),
+        },
+      }).task;
+    if (!task) return { task: null };
+    const updated = deps.tasks.update(task.id, {
+      status: nextStatus,
+      executor: "agent",
+      strategy: "agent_workflow",
+      ...(input.threadRef ? { threadRef: input.threadRef } : {}),
+      artifactsMerge: {
+        ...(input.mrUrl ? { mrUrl: input.mrUrl } : {}),
+        ...(input.artifacts ?? {}),
+      },
+      logEntry: {
+        event: nextStatus === "waiting_external" ? "waiting_external" : "in_progress",
+        strategy: "agent_workflow",
+        detail: input.mrUrl
+          ? `Recorded in-progress task with MR ${input.mrUrl}`
+          : `Recorded in-progress task from active chat turn`,
+      },
+    });
+    return { task: updated ?? task };
   }
 
   if (input.exit === "create_and_ask_approval") {

@@ -39,23 +39,24 @@ export function buildControlledTriageMcpTool(opts: TriageMcpToolOptions): Sessio
     definition: {
       name: "cog_triage_work",
       description:
-        "Record the triage outcome of an investigated work request in this chat. Use ONLY when a real work issue/requirement has been diagnosed: (1) `create_and_ask_approval` to log a dev/fix task and send a 3-option approval card (Approve Agent Dev+MR / Owner Handles / Ignore) when code/MR needs Owner approval; (2) `create_and_run` to log and execute an already-approved task; (3) `create_and_handoff` to hand a human-only task directly to the Owner; (4) `redirect_no_todo` when the issue belongs to another owner.",
+        "Record the triage outcome of an investigated work request in this chat. Use ONLY when a real work issue/requirement has been diagnosed: (1) `record_in_progress` to log (or update with mrUrl) a task that THIS active conversation turn is already executing directly (e.g. Owner issued /g, /o, or @self to fix a bug / open an MR — records to 工作待办 and binds CR/merge tracking WITHOUT launching a duplicate background runner); (2) `create_and_ask_approval` to log a dev/fix task and send a 3-option approval card (Approve Agent Dev+MR / Owner Handles / Ignore) when code/MR needs Owner approval; (3) `create_and_run` to log and execute a task in the background; (4) `create_and_handoff` to hand a human-only task directly to the Owner; (5) `redirect_no_todo` when the issue belongs to another owner.",
       inputSchema: {
         type: "object",
         properties: {
           exit: {
             type: "string",
             enum: [
+              "record_in_progress",
               "create_and_ask_approval",
               "create_and_run",
               "create_and_handoff",
               "redirect_no_todo",
             ],
-            description: "Which of the 4 triage exits to execute.",
+            description: "Which of the 5 triage exits to execute.",
           },
           title: {
             type: "string",
-            description: "Concise work task title (required for create_and_run / create_and_handoff).",
+            description: "Concise work task title (required for all task-creating exits).",
           },
           detail: {
             type: "string",
@@ -68,12 +69,21 @@ export function buildControlledTriageMcpTool(opts: TriageMcpToolOptions): Sessio
           priority: {
             type: "string",
             enum: ["p0", "p1", "p2", "p3"],
-            description: "Urgency priority (default p2; p1 for create_and_handoff).",
+            description: "Urgency priority (default p2; p1 for bugfix/approval/handoff).",
           },
           project: { type: "string", description: "Optional project or repo name." },
+          mrUrl: {
+            type: "string",
+            description: "Optional MR/PR URL when recording or updating an in-progress dev task (for record_in_progress).",
+          },
+          status: {
+            type: "string",
+            enum: ["in_progress", "waiting_external"],
+            description: "Optional task status for record_in_progress ('in_progress' while coding, 'waiting_external' once MR is posted for CR).",
+          },
           findingsSummary: {
             type: "string",
-            description: "Partial investigation findings & blocker (required for create_and_handoff).",
+            description: "Investigation findings & proposed plan/blocker (required for create_and_ask_approval / create_and_handoff).",
           },
           redirectedTo: {
             type: "string",
@@ -128,7 +138,45 @@ export function buildControlledTriageMcpTool(opts: TriageMcpToolOptions): Sessio
 
       const title = String(args.title ?? "").trim();
       if (!title) {
-        return mcpError("title is required for create_and_ask_approval / create_and_run / create_and_handoff");
+        return mcpError("title is required for record_in_progress / create_and_ask_approval / create_and_run / create_and_handoff");
+      }
+
+      if (exit === "record_in_progress") {
+        const mrUrl =
+          typeof args.mrUrl === "string" && args.mrUrl.trim() ? args.mrUrl.trim() : undefined;
+        const status =
+          args.status === "in_progress" || args.status === "waiting_external"
+            ? args.status
+            : undefined;
+        const res = await triageWorkItem(
+          {
+            tasks: opts.tasks,
+            inbox: opts.inbox,
+            taskRunner: opts.taskRunner,
+            onInboxCreated: opts.onInboxCreated,
+          },
+          {
+            exit: "record_in_progress",
+            title,
+            detail: typeof args.detail === "string" ? args.detail : undefined,
+            category: typeof args.category === "string" ? args.category : "bugfix",
+            priority: priority ?? "p1",
+            project: typeof args.project === "string" ? args.project : undefined,
+            chatId: opts.chatId,
+            threadRef,
+            sourceRef,
+            ring: opts.ring,
+            mrUrl,
+            status,
+          }
+        );
+        return mcpOkJson({
+          ok: true,
+          exit,
+          taskId: res.task?.id ?? null,
+          status: res.task?.status ?? null,
+          threadRef: res.task?.threadRef ?? threadRef,
+        });
       }
 
       if (exit === "create_and_ask_approval") {
