@@ -41,6 +41,7 @@ async function main(): Promise<void> {
       openAiApiKey: process.env.OPENAI_API_KEY?.trim() || undefined,
       decisionModel: process.env.OPENAI_DECISION_MODEL?.trim() || "gpt-6-luna",
       extractorWorkerId: process.env.EXTRACTOR_WORKER_ID?.trim() || "codex-extractor",
+      ownerDisplayName: process.env.OWNER_DISPLAY_NAME?.trim() || undefined,
       extractorCwd: path.join(dataDir, "workers", "extractor-empty-cwd"),
       taskWorkerId: process.env.TASK_WORKER_ID?.trim() || "codex",
       todoPolicyFile: process.env.TODO_POLICY_FILE ?? resolveDefaultConfigPath("todo-policy.yaml"),

@@ -80,6 +80,8 @@ export interface CognitiveAppConfig {
   decisionEngine?: DecisionEngine;
   /** Dedicated stateless ACP worker id for extraction (defaults to `"codex-extractor"` if configured in workers). */
   extractorWorkerId?: string;
+  /** Human-readable Owner display name/aliases used to filter extracted tasks strictly to Owner-owned actions. */
+  ownerDisplayName?: string;
   /** Isolated empty working directory for extractor worker. */
   extractorCwd?: string;
   /** Default worker id used by autonomous task strategies (`agent_prep` / `agent_workflow`). Defaults to `"codex"`. */
@@ -286,7 +288,8 @@ export class PersonalAgentApp {
             workerId: extractorWorkerId,
             lane: "ingest",
             cwd: cogCfg.extractorCwd,
-          })
+          }),
+          { ownerLabel: cogCfg.ownerDisplayName }
         )
       : undefined;
 
