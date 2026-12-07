@@ -801,6 +801,13 @@ input[type="checkbox"] {
   flex-wrap: wrap;
 }
 
+#tab-cognitive .cog-toolbar input,
+#tab-cognitive .cog-toolbar select,
+#tab-cognitive .row > select,
+#tab-cognitive .row > input {
+  width: auto;
+}
+
 .cog-pager {
   display: flex;
   align-items: center;
