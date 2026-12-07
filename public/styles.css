@@ -723,3 +723,133 @@ details.tool-card pre {
   padding: 0 10px 6px;
   user-select: none;
 }
+
+.btn.danger {
+  background: rgba(229, 83, 83, 0.14);
+  border-color: rgba(229, 83, 83, 0.45);
+  color: #ff8a8a;
+}
+
+.btn.danger:hover {
+  background: rgba(229, 83, 83, 0.26);
+}
+
+.cog-kpi-clickable {
+  cursor: pointer;
+  transition: border-color 140ms ease, transform 140ms ease;
+}
+
+.cog-kpi-clickable:hover {
+  border-color: var(--primary);
+  transform: translateY(-1px);
+}
+
+.cog-subtabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.cog-subtabs-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cog-subtab {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  padding: 7px 14px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  transition: all 120ms ease;
+}
+
+.cog-subtab:hover {
+  color: var(--text);
+  background: var(--panel-alt);
+}
+
+.cog-subtab.active {
+  color: #fff;
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.cog-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cog-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.cog-wiki-split {
+  display: grid;
+  grid-template-columns: minmax(280px, 38%) 1fr;
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .cog-wiki-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+.cog-wiki-row {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-alt);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.cog-wiki-row:hover {
+  border-color: var(--primary);
+}
+
+.cog-wiki-row.selected {
+  border-color: var(--primary);
+  background: rgba(79, 124, 255, 0.14);
+}
+
+.cog-task-log {
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: rgba(0, 0, 0, 0.22);
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.cog-task-log-item {
+  padding: 3px 0;
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.06);
+}
+
+.cog-task-log-item:last-child {
+  border-bottom: none;
+}

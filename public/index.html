@@ -552,112 +552,165 @@
         <!-- TAB 9: COGNITIVE STUDIO (4 CLEAN BLOCKS: WIKI / MEMORY / TASKS / INBOX) -->
         <section id="tab-cognitive" class="tab-panel hidden">
           <div class="kpi-grid">
-            <div class="kpi-card">
-              <div class="kpi-label">知识库 Wiki 页数</div>
+            <div class="kpi-card cog-kpi-clickable" data-cog-jump="wiki">
+              <div class="kpi-label">📚 知识库 Wiki 页数</div>
               <div id="cog-kpi-wiki" class="kpi-value">0</div>
             </div>
-            <div class="kpi-card">
-              <div class="kpi-label">活跃记忆数</div>
+            <div class="kpi-card cog-kpi-clickable" data-cog-jump="memories">
+              <div class="kpi-label">🧠 活跃记忆数</div>
               <div id="cog-kpi-mem" class="kpi-value">0</div>
             </div>
-            <div class="kpi-card">
-              <div class="kpi-label">进行中工作待办</div>
+            <div class="kpi-card cog-kpi-clickable" data-cog-jump="tasks">
+              <div class="kpi-label">📋 进行中工作待办</div>
               <div id="cog-kpi-tasks" class="kpi-value">0</div>
             </div>
-            <div class="kpi-card">
-              <div class="kpi-label">待我拍板收件箱</div>
+            <div class="kpi-card cog-kpi-clickable" data-cog-jump="inbox">
+              <div class="kpi-label">📥 待我拍板收件箱</div>
               <div id="cog-kpi-inbox" class="kpi-value">0</div>
             </div>
           </div>
 
-          <div class="two-col mt">
-            <!-- Block 4: Persistent Human Inbox -->
-            <div class="card">
-              <div class="row between">
-                <h3>📥 介入收件箱（3 秒拍板，不混待办）</h3>
-                <button id="cog-refresh-btn" class="btn small">刷新全部</button>
-              </div>
-              <div id="cog-inbox-list" class="stack mt"></div>
+          <div class="cog-subtabs mt">
+            <div class="cog-subtabs-group">
+              <button class="cog-subtab active" data-cog-tab="inbox">📥 介入收件箱</button>
+              <button class="cog-subtab" data-cog-tab="tasks">📋 工作待办</button>
+              <button class="cog-subtab" data-cog-tab="memories">🧠 记忆本</button>
+              <button class="cog-subtab" data-cog-tab="wiki">📚 知识库 Wiki</button>
+              <button class="cog-subtab" data-cog-tab="recall">🔍 4 环召回沙箱</button>
             </div>
+            <button id="cog-refresh-btn" class="btn small">刷新数据</button>
+          </div>
 
-            <!-- Block 3: Clean Work Tasks -->
-            <div class="card">
-              <div class="row between">
-                <h3>📋 工作待办清单（仅真实需求/问题）</h3>
+          <!-- Sub-panel 1: Persistent Human Inbox -->
+          <div id="cog-pane-inbox" class="card mt">
+            <div class="row between">
+              <h3>📥 介入收件箱（3 秒拍板，不混待办）</h3>
+              <div class="cog-toolbar">
+                <input id="cog-inbox-search" placeholder="搜索标题/内容..." style="width:220px" />
+                <select id="cog-inbox-status">
+                  <option value="pending" selected>待处理 (pending)</option>
+                  <option value="resolved">已处理 (resolved)</option>
+                  <option value="dismissed">已忽略 (dismissed)</option>
+                  <option value="">全部状态</option>
+                </select>
+              </div>
+            </div>
+            <div id="cog-inbox-list" class="stack mt"></div>
+            <div id="cog-inbox-pager" class="cog-pager"></div>
+          </div>
+
+          <!-- Sub-panel 2: Clean Work Tasks -->
+          <div id="cog-pane-tasks" class="card mt hidden">
+            <div class="row between">
+              <h3>📋 工作待办清单（同一事项归并 + 进度时间线）</h3>
+              <div class="cog-toolbar">
+                <input id="cog-task-search" placeholder="搜索待办标题/详情..." style="width:220px" />
+                <select id="cog-task-status">
+                  <option value="active" selected>进行中</option>
+                  <option value="done">已完成</option>
+                  <option value="cancelled">已取消</option>
+                  <option value="">全部状态</option>
+                </select>
                 <button id="cog-run-next-btn" class="btn small primary">调度执行下一条</button>
               </div>
-              <div class="row mt">
-                <input id="cog-new-task-title" placeholder="新增待办标题..." style="flex:1" />
-                <select id="cog-new-task-pri">
-                  <option value="p1">P1</option>
-                  <option value="p0">P0</option>
-                  <option value="p2" selected>P2</option>
-                  <option value="p3">P3</option>
-                </select>
-                <input id="cog-new-task-cat" placeholder="分类 (如 prd_review)" style="width:140px" />
-                <button id="cog-add-task-btn" class="btn small">添加</button>
-              </div>
-              <div id="cog-tasks-list" class="stack mt"></div>
             </div>
+            <div class="row mt">
+              <input id="cog-new-task-title" placeholder="新增待办标题..." style="flex:1" />
+              <select id="cog-new-task-pri">
+                <option value="p1">P1</option>
+                <option value="p0">P0</option>
+                <option value="p2" selected>P2</option>
+                <option value="p3">P3</option>
+              </select>
+              <input id="cog-new-task-cat" placeholder="分类 (如 bugfix / prd_review)" style="width:180px" />
+              <button id="cog-add-task-btn" class="btn small">添加</button>
+            </div>
+            <div id="cog-tasks-list" class="stack mt"></div>
+            <div id="cog-tasks-pager" class="cog-pager"></div>
           </div>
 
-          <div class="two-col mt">
-            <!-- Block 2: Memory Notebook -->
-            <div class="card">
-              <div class="row between">
-                <h3>🧠 记忆本（fact / preference / person_note）</h3>
+          <!-- Sub-panel 3: Memory Notebook -->
+          <div id="cog-pane-memories" class="card mt hidden">
+            <div class="row between">
+              <h3>🧠 记忆本（人物分工 / 个人偏好 / 聊天结论）</h3>
+              <div class="cog-toolbar">
+                <input id="cog-mem-search" placeholder="搜索主题/正文/来源..." style="width:220px" />
                 <select id="cog-mem-kind">
                   <option value="">全部类型</option>
-                  <option value="fact">fact（事实/决议）</option>
-                  <option value="preference">preference（偏好/规则）</option>
                   <option value="person_note">person_note（人物/负责人）</option>
+                  <option value="preference">preference（偏好/规则）</option>
+                  <option value="fact">fact（事实/决议）</option>
                 </select>
-              </div>
-              <div class="row mt">
-                <input id="cog-cmd-input" placeholder="快捷指令：/remember --team ... 或 /rule ... 或 /ingest <路径/链接>" style="flex:1" />
-                <button id="cog-cmd-run-btn" class="btn small primary">执行</button>
-              </div>
-              <div id="cog-cmd-msg" class="muted small mt"></div>
-              <div id="cog-memories-list" class="stack mt"></div>
-            </div>
-
-            <!-- 4-Ring Recall Simulator & Funnel Audit -->
-            <div class="card">
-              <h3>🔍 4 环 Recall 沙箱模拟器 &amp; 召回漏斗</h3>
-              <div class="row mt">
-                <input id="cog-sim-query" placeholder="输入检索问题（验证 4 环隔离与精排打分）..." style="flex:1" />
-                <select id="cog-sim-audience">
-                  <option value="owner_dm">Ring 0+2+3 (Owner 私聊)</option>
-                  <option value="internal_group">Ring 1+2+3 (内部群)</option>
-                  <option value="external">Ring 3 (外部群)</option>
+                <select id="cog-mem-status">
+                  <option value="active" selected>活跃 (active)</option>
+                  <option value="retracted">已撤回 (retracted)</option>
+                  <option value="superseded">已替代 (superseded)</option>
+                  <option value="">全部状态</option>
                 </select>
-                <input id="cog-sim-chat" placeholder="可选 chatId" style="width:120px" />
-                <button id="cog-sim-btn" class="btn small primary">模拟召回</button>
+                <select id="cog-mem-ring">
+                  <option value="">全部安全环</option>
+                  <option value="owner_private">owner_private</option>
+                  <option value="team_shared">team_shared</option>
+                  <option value="chat_local">chat_local:*</option>
+                </select>
+                <button id="cog-mem-batch-retract" class="btn small danger hidden">批量撤回已选</button>
               </div>
-              <pre id="cog-sim-output" class="code-box mt" style="max-height:260px;overflow:auto;">点击「模拟召回」查看不同安全环的命中与淘汰漏斗...</pre>
-              <h4 class="mt">最近召回漏斗审计（audit_retrievals）</h4>
-              <div id="cog-retrievals-list" class="stack mt"></div>
             </div>
+            <div class="row mt">
+              <input id="cog-cmd-input" placeholder="快捷指令：/remember [人名] ... 或 /rule ... 或 /ingest <路径/链接>" style="flex:1" />
+              <button id="cog-cmd-run-btn" class="btn small primary">执行</button>
+            </div>
+            <div id="cog-cmd-msg" class="muted small mt"></div>
+            <div id="cog-memories-list" class="stack mt"></div>
+            <div id="cog-memories-pager" class="cog-pager"></div>
           </div>
 
-          <!-- Block 1: Wiki Knowledge Vault -->
-          <div class="card mt">
+          <!-- Sub-panel 4: Wiki Knowledge Vault -->
+          <div id="cog-pane-wiki" class="card mt hidden">
             <div class="row between">
               <h3>📚 知识库 Wiki（Git Markdown · 支持 human_locked 手改保护）</h3>
               <span id="cog-wiki-msg" class="muted small"></span>
             </div>
-            <div class="two-col mt">
+            <div class="cog-wiki-split mt">
               <div>
-                <div id="cog-wiki-list" class="stack"></div>
+                <div class="cog-toolbar">
+                  <input id="cog-wiki-search" placeholder="搜索标题或 slug..." style="flex:1;min-width:160px" />
+                  <select id="cog-wiki-ring">
+                    <option value="">全部环</option>
+                    <option value="owner_private">owner_private</option>
+                    <option value="team_shared">team_shared</option>
+                  </select>
+                </div>
+                <div id="cog-wiki-list" class="stack mt"></div>
+                <div id="cog-wiki-pager" class="cog-pager"></div>
               </div>
               <div>
                 <div class="row">
                   <input id="cog-wiki-slug" placeholder="页面 slug，如 topics/guide" style="flex:1" />
                   <button id="cog-wiki-save-btn" class="btn small primary">保存并重建索引</button>
+                  <button id="cog-wiki-delete-btn" class="btn small danger">删除此文档</button>
                 </div>
-                <textarea id="cog-wiki-editor" rows="10" class="mt" style="width:100%;font-family:monospace;" placeholder="选择左侧页面或输入新 slug 编写 Markdown（YAML frontmatter 支持 ring / human_locked: true）"></textarea>
+                <textarea id="cog-wiki-editor" rows="20" class="mt" style="width:100%;font-family:monospace;" placeholder="点击左侧任意文档加载编辑，或输入新 slug 编写 Markdown（YAML frontmatter 支持 ring / human_locked: true）"></textarea>
               </div>
             </div>
+          </div>
+
+          <!-- Sub-panel 5: 4-Ring Recall Simulator & Funnel Audit -->
+          <div id="cog-pane-recall" class="card mt hidden">
+            <h3>🔍 4 环 Recall 沙箱模拟器 &amp; 召回漏斗</h3>
+            <div class="row mt">
+              <input id="cog-sim-query" placeholder="输入检索问题（验证 4 环隔离与精排打分）..." style="flex:1" />
+              <select id="cog-sim-audience">
+                <option value="owner_dm">Ring 0+2+3 (Owner 私聊)</option>
+                <option value="internal_group">Ring 1+2+3 (内部群)</option>
+                <option value="external">Ring 3 (外部群)</option>
+              </select>
+              <input id="cog-sim-chat" placeholder="可选 chatId" style="width:140px" />
+              <button id="cog-sim-btn" class="btn small primary">模拟召回</button>
+            </div>
+            <pre id="cog-sim-output" class="code-box mt" style="max-height:320px;overflow:auto;">点击「模拟召回」查看不同安全环的命中与淘汰漏斗...</pre>
+            <h4 class="mt">最近召回漏斗审计（audit_retrievals）</h4>
+            <div id="cog-retrievals-list" class="stack mt"></div>
           </div>
         </section>
       </main>

@@ -1004,46 +1004,79 @@
 
   // -------------------- Module 7: Cognitive 4-Block Studio --------------------
 
-  async function refreshCognitive() {
-    const kind = $("cog-mem-kind")?.value || "";
-    const [statsRes, inboxRes, tasksRes, memRes, wikiRes, retRes] = await Promise.all([
-      api("/api/cognitive/stats"),
-      api("/api/cognitive/inbox?status=pending&limit=50"),
-      api("/api/cognitive/tasks?limit=80"),
-      api(`/api/cognitive/memories?limit=80${kind ? `&kind=${encodeURIComponent(kind)}` : ""}`),
-      api("/api/cognitive/wiki"),
-      api("/api/audit/retrievals?limit=10"),
-    ]);
+  const cogState = {
+    activeTab: "inbox",
+    inbox: [],
+    tasks: [],
+    memories: [],
+    wiki: [],
+    retrievals: [],
+    selectedWikiSlug: "",
+    selectedMemIds: new Set(),
+    pages: { inbox: 1, tasks: 1, memories: 1, wiki: 1 },
+    pageSize: { inbox: 10, tasks: 10, memories: 10, wiki: 12 },
+  };
 
-    const s = statsRes.stats || {};
-    $("cog-kpi-wiki").textContent = String(s.wiki?.pages ?? 0);
-    $("cog-kpi-mem").textContent = String(s.memoriesByStatus?.active ?? 0);
-    const activeTasks =
-      (s.tasksByStatus?.open ?? 0) +
-      (s.tasksByStatus?.in_progress ?? 0) +
-      (s.tasksByStatus?.waiting_external ?? 0) +
-      (s.tasksByStatus?.waiting_inbox ?? 0);
-    $("cog-kpi-tasks").textContent = String(activeTasks);
-    const pendingInboxCount = s.inboxByStatus?.pending ?? 0;
-    $("cog-kpi-inbox").textContent = String(pendingInboxCount);
-    const badge = $("badge-inbox");
-    if (badge) {
-      badge.textContent = String(pendingInboxCount);
-      badge.classList.toggle("hidden", pendingInboxCount === 0);
-    }
+  function switchCogTab(tab) {
+    cogState.activeTab = tab;
+    document.querySelectorAll(".cog-subtab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.cogTab === tab);
+    });
+    ["inbox", "tasks", "memories", "wiki", "recall"].forEach((k) => {
+      $(`cog-pane-${k}`)?.classList.toggle("hidden", k !== tab);
+    });
+  }
 
-    // Inbox list
-    const inboxItems = inboxRes.items || [];
-    $("cog-inbox-list").innerHTML = inboxItems.length
-      ? inboxItems
+  document.querySelectorAll(".cog-subtab").forEach((btn) => {
+    btn.addEventListener("click", () => switchCogTab(btn.dataset.cogTab));
+  });
+  document.querySelectorAll("[data-cog-jump]").forEach((card) => {
+    card.addEventListener("click", () => switchCogTab(card.dataset.cogJump));
+  });
+
+  function renderPager(elId, total, page, pageSize, onPage) {
+    const el = $(elId);
+    if (!el) return;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(Math.max(1, page), totalPages);
+    el.innerHTML = `
+      <span>共 <strong>${total}</strong> 条 · 第 ${safePage} / ${totalPages} 页（每页 ${pageSize} 条）</span>
+      <div class="row">
+        <button class="btn small" data-pg-prev ${safePage <= 1 ? "disabled" : ""}>上一页</button>
+        <button class="btn small" data-pg-next ${safePage >= totalPages ? "disabled" : ""}>下一页</button>
+      </div>
+    `;
+    el.querySelector("[data-pg-prev]")?.addEventListener("click", () => onPage(Math.max(1, safePage - 1)));
+    el.querySelector("[data-pg-next]")?.addEventListener("click", () => onPage(Math.min(totalPages, safePage + 1)));
+  }
+
+  function renderCogInbox() {
+    const q = ($("cog-inbox-search")?.value || "").trim().toLowerCase();
+    const filtered = cogState.inbox.filter((it) => {
+      if (!q) return true;
+      return `${it.title || ""} ${it.summary || ""} ${it.kind || ""}`.toLowerCase().includes(q);
+    });
+    const ps = cogState.pageSize.inbox;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / ps));
+    cogState.pages.inbox = Math.min(cogState.pages.inbox, totalPages);
+    const start = (cogState.pages.inbox - 1) * ps;
+    const slice = filtered.slice(start, start + ps);
+
+    $("cog-inbox-list").innerHTML = slice.length
+      ? slice
           .map(
             (it) => `
             <div class="item-box">
               <div class="row between">
                 <strong>${esc(it.title)}</strong>
-                <span class="tag warn">${esc(it.kind)}</span>
+                <div class="row">
+                  <span class="tag warn">${esc(it.kind)}</span>
+                  ${outcomeTag(it.status)}
+                </div>
               </div>
               <div class="small mt" style="white-space:pre-wrap">${esc(it.summary)}</div>
+              <div class="small muted mt">${fmtTime(it.createdAtMs)} · ${esc(it.id)}</div>
+              ${it.status === "pending" ? `
               <div class="row mt">
                 ${(it.options && it.options.length ? it.options : [{ id: "approve", label: "确认" }, { id: "dismiss", label: "忽略" }])
                   .map(
@@ -1051,11 +1084,11 @@
                       `<button class="btn small ${idx === 0 ? "primary" : ""}" data-inbox-resolve="${esc(it.id)}" data-opt="${esc(o.id)}">${esc(o.label)}</button>`
                   )
                   .join("")}
-              </div>
+              </div>` : ""}
             </div>`
           )
           .join("")
-      : `<div class="muted small">收件箱已清空 🎉</div>`;
+      : `<div class="muted small">当前筛选下无收件箱条目 🎉</div>`;
 
     document.querySelectorAll("[data-inbox-resolve]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -1067,31 +1100,62 @@
       });
     });
 
-    // Tasks list
-    const tasks = tasksRes.tasks || [];
-    $("cog-tasks-list").innerHTML = tasks.length
-      ? tasks
-          .map(
-            (t) => `
+    renderPager("cog-inbox-pager", filtered.length, cogState.pages.inbox, ps, (p) => {
+      cogState.pages.inbox = p;
+      renderCogInbox();
+    });
+  }
+
+  function renderCogTasks() {
+    const q = ($("cog-task-search")?.value || "").trim().toLowerCase();
+    const st = $("cog-task-status")?.value || "";
+    const filtered = cogState.tasks.filter((t) => {
+      if (st === "active" && (t.status === "done" || t.status === "cancelled")) return false;
+      if (st && st !== "active" && t.status !== st) return false;
+      if (!q) return true;
+      return `${t.title || ""} ${t.detail || ""} ${t.category || ""} ${t.project || ""}`.toLowerCase().includes(q);
+    });
+    const ps = cogState.pageSize.tasks;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / ps));
+    cogState.pages.tasks = Math.min(cogState.pages.tasks, totalPages);
+    const start = (cogState.pages.tasks - 1) * ps;
+    const slice = filtered.slice(start, start + ps);
+
+    $("cog-tasks-list").innerHTML = slice.length
+      ? slice
+          .map((t) => {
+            const logs = Array.isArray(t.runLog) ? t.runLog.slice(-6).reverse() : [];
+            return `
             <div class="item-box">
               <div class="row between">
-                <strong>[${esc(t.priority.toUpperCase())}] ${esc(t.title)}</strong>
+                <strong>[${esc((t.priority || "p2").toUpperCase())}] ${esc(t.title)}</strong>
                 <div class="row">
                   <span class="tag info">${esc(t.executor)}</span>
                   ${outcomeTag(t.status)}
                 </div>
               </div>
-              <div class="small muted mt">分类: ${esc(t.category)} · 策略: ${esc(t.strategy || "未路由")} · 环: ${esc(t.ring)}</div>
+              <div class="small muted mt">分类: ${esc(t.category)} · 策略: ${esc(t.strategy || "未路由")} · 环: ${esc(t.ring)} · 更新: ${fmtTime(t.updatedAtMs)}</div>
+              ${t.detail ? `<div class="small mt" style="white-space:pre-wrap">${esc(t.detail)}</div>` : ""}
+              ${logs.length ? `
+              <div class="cog-task-log">
+                <div class="muted" style="margin-bottom:4px">最近进度记录（${logs.length} 条）</div>
+                ${logs
+                  .map(
+                    (l) =>
+                      `<div class="cog-task-log-item"><span class="muted">${fmtTime(l.tsMs)}</span> [${esc(l.event)}] ${esc(l.detail || "")}</div>`
+                  )
+                  .join("")}
+              </div>` : ""}
               ${t.status !== "done" && t.status !== "cancelled" ? `
               <div class="row mt">
                 <button class="btn small primary" data-task-run="${esc(t.id)}">执行/路由</button>
                 <button class="btn small" data-task-done="${esc(t.id)}">标为完成</button>
-                <button class="btn small" data-task-cancel="${esc(t.id)}">取消</button>
+                <button class="btn small danger" data-task-cancel="${esc(t.id)}">取消</button>
               </div>` : ""}
-            </div>`
-          )
+            </div>`;
+          })
           .join("")
-      : `<div class="muted small">暂无工作待办</div>`;
+      : `<div class="muted small">当前筛选下暂无工作待办</div>`;
 
     document.querySelectorAll("[data-task-run]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -1121,15 +1185,45 @@
       });
     });
 
-    // Memories list
-    const mems = memRes.memories || [];
-    $("cog-memories-list").innerHTML = mems.length
-      ? mems
+    renderPager("cog-tasks-pager", filtered.length, cogState.pages.tasks, ps, (p) => {
+      cogState.pages.tasks = p;
+      renderCogTasks();
+    });
+  }
+
+  function updateBatchMemBtn() {
+    const btn = $("cog-mem-batch-retract");
+    if (!btn) return;
+    const n = cogState.selectedMemIds.size;
+    btn.classList.toggle("hidden", n === 0);
+    btn.textContent = `批量撤回已选 (${n})`;
+  }
+
+  function renderCogMemories() {
+    const q = ($("cog-mem-search")?.value || "").trim().toLowerCase();
+    const ringFilter = $("cog-mem-ring")?.value || "";
+    const filtered = cogState.memories.filter((m) => {
+      if (ringFilter === "chat_local" && !String(m.ring || "").startsWith("chat_local:")) return false;
+      if (ringFilter && ringFilter !== "chat_local" && m.ring !== ringFilter) return false;
+      if (!q) return true;
+      return `${m.subject || ""} ${m.content || ""} ${m.sourceRef || ""}`.toLowerCase().includes(q);
+    });
+    const ps = cogState.pageSize.memories;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / ps));
+    cogState.pages.memories = Math.min(cogState.pages.memories, totalPages);
+    const start = (cogState.pages.memories - 1) * ps;
+    const slice = filtered.slice(start, start + ps);
+
+    $("cog-memories-list").innerHTML = slice.length
+      ? slice
           .map(
             (m) => `
             <div class="item-box">
               <div class="row between">
-                <strong>${esc(m.subject || m.kind)}</strong>
+                <label class="row" style="cursor:pointer;gap:8px">
+                  ${m.status === "active" ? `<input type="checkbox" data-mem-chk="${esc(m.id)}" ${cogState.selectedMemIds.has(m.id) ? "checked" : ""} />` : ""}
+                  <strong>${esc(m.subject || m.kind)}</strong>
+                </label>
                 <div class="row">
                   <span class="tag info">${esc(m.kind)}</span>
                   <span class="tag muted">${esc(m.ring)}</span>
@@ -1140,20 +1234,28 @@
               <div class="small muted mt">来源: ${esc(m.sourceRef)} · ${fmtTime(m.updatedAtMs)}</div>
               ${m.status === "active" ? `
               <div class="row mt">
-                <button class="btn small" data-mem-retract="${esc(m.id)}">撤回/遗忘</button>
+                <button class="btn small danger" data-mem-retract="${esc(m.id)}">撤回/遗忘</button>
                 ${m.ring !== "team_shared" ? `<button class="btn small" data-mem-promote="${esc(m.id)}">升至 team_shared</button>` : ""}
               </div>` : ""}
             </div>`
           )
           .join("")
-      : `<div class="muted small">暂无记忆</div>`;
+      : `<div class="muted small">当前筛选下暂无记忆</div>`;
 
+    document.querySelectorAll("[data-mem-chk]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        if (chk.checked) cogState.selectedMemIds.add(chk.dataset.memChk);
+        else cogState.selectedMemIds.delete(chk.dataset.memChk);
+        updateBatchMemBtn();
+      });
+    });
     document.querySelectorAll("[data-mem-retract]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         await api(`/api/cognitive/memories/${encodeURIComponent(btn.dataset.memRetract)}`, {
           method: "PATCH",
           body: JSON.stringify({ status: "retracted" }),
         });
+        cogState.selectedMemIds.delete(btn.dataset.memRetract);
         await refreshCognitive();
       });
     });
@@ -1166,40 +1268,114 @@
         await refreshCognitive();
       });
     });
+    updateBatchMemBtn();
 
-    // Wiki list
-    const pages = wikiRes.pages || [];
-    $("cog-wiki-list").innerHTML = pages.length
-      ? pages
+    renderPager("cog-memories-pager", filtered.length, cogState.pages.memories, ps, (p) => {
+      cogState.pages.memories = p;
+      renderCogMemories();
+    });
+  }
+
+  function renderCogWiki() {
+    const q = ($("cog-wiki-search")?.value || "").trim().toLowerCase();
+    const ringFilter = $("cog-wiki-ring")?.value || "";
+    const filtered = cogState.wiki.filter((p) => {
+      if (ringFilter && p.ring !== ringFilter) return false;
+      if (!q) return true;
+      return `${p.title || ""} ${p.slug || ""} ${p.summary || ""}`.toLowerCase().includes(q);
+    });
+    const ps = cogState.pageSize.wiki;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / ps));
+    cogState.pages.wiki = Math.min(cogState.pages.wiki, totalPages);
+    const start = (cogState.pages.wiki - 1) * ps;
+    const slice = filtered.slice(start, start + ps);
+
+    $("cog-wiki-list").innerHTML = slice.length
+      ? slice
           .map(
             (p) => `
-            <div class="item-box" style="cursor:pointer" data-wiki-open="${esc(p.slug)}">
+            <div class="cog-wiki-row ${cogState.selectedWikiSlug === p.slug ? "selected" : ""}" data-wiki-open="${esc(p.slug)}">
               <div class="row between">
-                <strong>${esc(p.title)}</strong>
+                <strong class="small">${esc(p.title)}</strong>
                 <div class="row">
-                  ${p.humanLocked ? `<span class="tag warn">🔒 human_locked</span>` : ""}
+                  ${p.humanLocked ? `<span class="tag warn">🔒</span>` : ""}
                   <span class="tag muted">${esc(p.ring)}</span>
                 </div>
               </div>
-              <div class="small mono muted">${esc(p.slug)}</div>
-              <div class="small mt">${esc((p.summary || "").slice(0, 100))}</div>
+              <div class="small mono muted" style="font-size:11px;margin-top:2px">${esc(p.slug)}</div>
             </div>`
           )
           .join("")
-      : `<div class="muted small">暂无 Wiki 文档，可在右侧新建或用 /ingest 导入</div>`;
+      : `<div class="muted small">当前筛选下无匹配 Wiki 文档</div>`;
 
     document.querySelectorAll("[data-wiki-open]").forEach((el) => {
       el.addEventListener("click", async () => {
         const slug = el.dataset.wikiOpen;
+        cogState.selectedWikiSlug = slug;
+        renderCogWiki();
         const data = await api(`/api/cognitive/wiki/${encodeURIComponent(slug)}`);
         $("cog-wiki-slug").value = slug;
-        $("cog-wiki-editor").value = data.rawMarkdown || (data.sections || []).map((x) => `## ${x.heading}\n${x.content}`).join("\n\n");
+        $("cog-wiki-editor").value =
+          data.rawMarkdown || (data.sections || []).map((x) => `## ${x.heading}\n${x.content}`).join("\n\n");
         $("cog-wiki-msg").textContent = `已加载 ${slug}`;
       });
     });
 
-    // Recent retrieval funnels
-    const rets = retRes.retrievals || [];
+    renderPager("cog-wiki-pager", filtered.length, cogState.pages.wiki, ps, (p) => {
+      cogState.pages.wiki = p;
+      renderCogWiki();
+    });
+  }
+
+  async function refreshCognitive() {
+    const kind = $("cog-mem-kind")?.value || "";
+    const memStatus = $("cog-mem-status")?.value || "";
+    const inboxStatus = $("cog-inbox-status")?.value || "";
+    const memQs = new URLSearchParams({ limit: "500" });
+    if (kind) memQs.set("kind", kind);
+    if (memStatus) memQs.set("status", memStatus);
+    const inbQs = new URLSearchParams({ limit: "200" });
+    if (inboxStatus) inbQs.set("status", inboxStatus);
+
+    const [statsRes, inboxRes, tasksRes, memRes, wikiRes, retRes] = await Promise.all([
+      api("/api/cognitive/stats"),
+      api(`/api/cognitive/inbox?${inbQs.toString()}`),
+      api("/api/cognitive/tasks?limit=200"),
+      api(`/api/cognitive/memories?${memQs.toString()}`),
+      api("/api/cognitive/wiki"),
+      api("/api/audit/retrievals?limit=20"),
+    ]);
+
+    const s = statsRes.stats || {};
+    $("cog-kpi-wiki").textContent = String(s.wiki?.pages ?? 0);
+    $("cog-kpi-mem").textContent = String(s.memoriesByStatus?.active ?? 0);
+    const activeTasks =
+      (s.tasksByStatus?.open ?? 0) +
+      (s.tasksByStatus?.in_progress ?? 0) +
+      (s.tasksByStatus?.waiting_external ?? 0) +
+      (s.tasksByStatus?.waiting_inbox ?? 0);
+    $("cog-kpi-tasks").textContent = String(activeTasks);
+    const pendingInboxCount = s.inboxByStatus?.pending ?? 0;
+    $("cog-kpi-inbox").textContent = String(pendingInboxCount);
+    const badge = $("badge-inbox");
+    if (badge) {
+      badge.textContent = String(pendingInboxCount);
+      badge.classList.toggle("hidden", pendingInboxCount === 0);
+    }
+
+    cogState.inbox = inboxRes.items || [];
+    cogState.tasks = tasksRes.tasks || [];
+    cogState.memories = memRes.memories || [];
+    cogState.wiki = wikiRes.pages || [];
+    cogState.retrievals = retRes.retrievals || [];
+    cogState.selectedMemIds.clear();
+
+    renderCogInbox();
+    renderCogTasks();
+    renderCogMemories();
+    renderCogWiki();
+
+    const rets = cogState.retrievals;
     $("cog-retrievals-list").innerHTML = rets.length
       ? rets
           .map(
@@ -1217,7 +1393,71 @@
   }
 
   $("cog-refresh-btn")?.addEventListener("click", () => void refreshCognitive());
-  $("cog-mem-kind")?.addEventListener("change", () => void refreshCognitive());
+  $("cog-inbox-status")?.addEventListener("change", () => {
+    cogState.pages.inbox = 1;
+    void refreshCognitive();
+  });
+  $("cog-inbox-search")?.addEventListener("input", () => {
+    cogState.pages.inbox = 1;
+    renderCogInbox();
+  });
+  $("cog-task-status")?.addEventListener("change", () => {
+    cogState.pages.tasks = 1;
+    renderCogTasks();
+  });
+  $("cog-task-search")?.addEventListener("input", () => {
+    cogState.pages.tasks = 1;
+    renderCogTasks();
+  });
+  $("cog-mem-kind")?.addEventListener("change", () => {
+    cogState.pages.memories = 1;
+    void refreshCognitive();
+  });
+  $("cog-mem-status")?.addEventListener("change", () => {
+    cogState.pages.memories = 1;
+    void refreshCognitive();
+  });
+  $("cog-mem-ring")?.addEventListener("change", () => {
+    cogState.pages.memories = 1;
+    renderCogMemories();
+  });
+  $("cog-mem-search")?.addEventListener("input", () => {
+    cogState.pages.memories = 1;
+    renderCogMemories();
+  });
+  $("cog-mem-batch-retract")?.addEventListener("click", async () => {
+    const ids = [...cogState.selectedMemIds];
+    if (!ids.length) return;
+    await Promise.all(
+      ids.map((id) =>
+        api(`/api/cognitive/memories/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ status: "retracted" }),
+        })
+      )
+    );
+    cogState.selectedMemIds.clear();
+    await refreshCognitive();
+  });
+  $("cog-wiki-search")?.addEventListener("input", () => {
+    cogState.pages.wiki = 1;
+    renderCogWiki();
+  });
+  $("cog-wiki-ring")?.addEventListener("change", () => {
+    cogState.pages.wiki = 1;
+    renderCogWiki();
+  });
+  $("cog-wiki-delete-btn")?.addEventListener("click", async () => {
+    const slug = $("cog-wiki-slug").value.trim();
+    if (!slug) return;
+    if (!window.confirm(`确认删除 Wiki 文档「${slug}」吗？`)) return;
+    await api(`/api/cognitive/wiki/${encodeURIComponent(slug)}`, { method: "DELETE" });
+    $("cog-wiki-slug").value = "";
+    $("cog-wiki-editor").value = "";
+    cogState.selectedWikiSlug = "";
+    $("cog-wiki-msg").textContent = `已删除 ${slug}`;
+    await refreshCognitive();
+  });
   $("cog-run-next-btn")?.addEventListener("click", async () => {
     await api("/api/cognitive/tasks/run-next", { method: "POST", body: "{}" });
     await refreshCognitive();
