@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto";
-import type { SessionRuntime } from "agent-framework-acp/kernel";
+import {
+  mcpError,
+  mcpOkJson,
+  type SessionRuntime,
+  type SessionTool,
+} from "agent-framework-acp/kernel";
+import {
+  resolveOutboundFormat,
+  type ChannelGatewayPort,
+  type OwnerNotifyPort,
+} from "agent-framework-acp/presets/chat-proxy";
 import type {
   InboxStore,
   TaskExecutionStrategy,
@@ -14,6 +24,8 @@ export interface AgentStrategyOptions {
   runtime: SessionRuntime;
   workerId: string;
   lane?: string;
+  gateway?: ChannelGatewayPort;
+  ownerNotify?: OwnerNotifyPort;
   onTaskCompleted?: (task: TaskRecord, summary: string) => Promise<void> | void;
 }
 
@@ -92,6 +104,92 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
     defaultExecutor: "agent",
     async execute(task) {
       const sessionKey = `task_exec:${task.id}`;
+      const chatId = task.chatId;
+      const anchor =
+        task.threadRef && task.threadRef.includes(":")
+          ? task.threadRef.slice(task.threadRef.indexOf(":") + 1) || "main"
+          : "main";
+      let sentToChatCount = 0;
+
+      const tools: SessionTool[] = [];
+      if (opts.gateway && chatId) {
+        const gw = opts.gateway;
+        tools.push({
+          definition: {
+            name: "send_message",
+            description:
+              "Post your progress or MR / test report back to the original authorized chat/thread. Supports real @mentions via `mentions`.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                text: { type: "string", description: "Message text to send." },
+                mentions: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      user_id: { type: "string" },
+                      name: { type: "string" },
+                    },
+                    required: ["user_id"],
+                  },
+                },
+              },
+              required: ["text"],
+            },
+          },
+          handler: async (args) => {
+            const text = typeof args.text === "string" ? args.text.trim() : "";
+            if (!text) return mcpError("text_required");
+            const rawMentions = Array.isArray(args.mentions) ? args.mentions : [];
+            const mentions = rawMentions
+              .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+              .map((m) => ({
+                userId: String(m.user_id ?? m.userId ?? "").trim(),
+                name: typeof m.name === "string" ? m.name.trim() : undefined,
+              }))
+              .filter((m) => m.userId.length > 0);
+            sentToChatCount += 1;
+            const res = await gw.sendMessage({
+              chatId,
+              anchor,
+              replyMode: anchor !== "main" ? "thread" : "plain",
+              format: resolveOutboundFormat(text),
+              text,
+              mentions: mentions.length > 0 ? mentions : undefined,
+              idempotencyKey: `task:${task.id}:send:${sentToChatCount}`,
+              markAgentSent: true,
+            });
+            return res.delivered
+              ? mcpOkJson({ ok: true, msgId: res.msgId })
+              : mcpError(res.errorCode ?? "send_failed");
+          },
+        });
+        if (gw.listChatMembers) {
+          tools.push({
+            definition: {
+              name: "list_chat_members",
+              description: "Look up member user_ids in the original chat for @mentions.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  query: { type: "string" },
+                  limit: { type: "number" },
+                },
+              },
+            },
+            handler: async (args) => {
+              const members = await gw.listChatMembers!(
+                chatId,
+                typeof args.query === "string" ? args.query : undefined,
+                typeof args.limit === "number" ? args.limit : 20
+              );
+              return mcpOkJson({ members });
+            },
+          });
+        }
+      }
+
       const res = await opts.runtime.runTurn({
         session: {
           sessionKey,
@@ -99,17 +197,23 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
           lane,
           systemPrompt: {
             text: [
-              "You are executing an authorized background work task.",
-              "Safety rules: use an isolated git worktree + feature branch; NEVER push to default branches; NEVER auto-merge; report root cause, test evidence, and MR URL concisely.",
+              "You are executing an Owner-approved background engineering work task.",
+              "Safety rules: use an isolated git worktree + feature branch; NEVER push to default branches; NEVER auto-merge; run relevant unit tests (and isolated test-host E2E if applicable); create the MR and report root cause, test evidence, and MR URL concisely.",
+              tools.length > 0
+                ? "When your MR and verification are ready, call `send_message` (and `list_chat_members` for real @mentions if reviewers are specified) to sync the result back to the original chat thread."
+                : "",
               "If you determine this task cannot be completed safely or lacks required info, explicitly start your reply with `CANNOT_DO:` followed by your partial findings.",
-            ].join("\n"),
+            ]
+              .filter(Boolean)
+              .join("\n"),
             mode: "append",
           },
-          metadata: { taskId: task.id, strategy: "agent_workflow" },
+          metadata: { taskId: task.id, strategy: "agent_workflow", chatId },
         },
         prompt: [
           `Task: ${task.title}`,
           `Category: ${task.category} | Priority: ${task.priority}`,
+          task.project ? `Project/Repo: ${task.project}` : "",
           task.detail ? `Details:\n${task.detail}` : "",
           Object.keys(task.artifacts).length > 0
             ? `Prior Artifacts:\n${JSON.stringify(task.artifacts)}`
@@ -117,6 +221,8 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
         ]
           .filter(Boolean)
           .join("\n\n"),
+        tools,
+        permissionEvaluator: () => "auto_allow",
       });
 
       const out = res.assistantText?.trim() ?? "";
@@ -142,6 +248,23 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
       }
 
       const mrMatch = out.match(/https?:\/\/\S+(?:merge_requests|pull|mr)\S*/i);
+      if (opts.ownerNotify) {
+        void opts.ownerNotify
+          .notify({
+            kind: "whisper",
+            title: `后台开发任务已执行完毕：${task.title}`,
+            body: [
+              mrMatch ? `MR: ${mrMatch[0]}` : "",
+              sentToChatCount > 0 ? `已同步回原会话（${sentToChatCount} 条消息）` : "尚未向原会话发消息，请核对下方摘要：",
+              out.slice(0, 600),
+            ]
+              .filter(Boolean)
+              .join("\n"),
+            traceId: `task:${task.id}`,
+          })
+          .catch(() => {});
+      }
+
       return {
         kind: "waiting_external",
         waitReason: "awaiting_cr_or_external_confirmation",
@@ -221,6 +344,20 @@ export type TriageDecisionInput =
       artifacts?: Record<string, unknown>;
     }
   | {
+      exit: "create_and_ask_approval";
+      title: string;
+      detail?: string;
+      category?: string;
+      priority?: TaskPriority;
+      project?: string;
+      chatId?: string;
+      threadRef?: string;
+      sourceRef?: string;
+      ring: VisibilityRing;
+      findingsSummary: string;
+      artifacts?: Record<string, unknown>;
+    }
+  | {
       exit: "create_and_handoff";
       title: string;
       detail?: string;
@@ -258,6 +395,46 @@ export async function triageWorkItem(
   if (input.exit === "redirect_no_todo") {
     deps.tasks.markSourceIgnored(input.sourceRef, `redirected_to:${input.redirectedTo}:${input.reason}`);
     return { suppressed: true };
+  }
+
+  if (input.exit === "create_and_ask_approval") {
+    const { task } = deps.tasks.upsert({
+      title: input.title,
+      detail: input.detail ?? input.findingsSummary,
+      category: input.category ?? "bugfix",
+      priority: input.priority ?? "p1",
+      project: input.project,
+      executor: "human",
+      strategy: "ask_owner",
+      chatId: input.chatId,
+      threadRef: input.threadRef,
+      sourceRef: input.sourceRef,
+      ring: input.ring,
+      artifacts: { ...(input.artifacts ?? {}), proposedPlan: input.findingsSummary },
+    });
+    if (!task) return { task: null };
+
+    const inb = deps.inbox.create({
+      kind: "ask_decision",
+      title: `请审批是否由 Agent 开发提 MR：${task.title}`,
+      summary: input.findingsSummary,
+      parentTaskId: task.id,
+      chatId: input.chatId,
+      ring: "owner_private",
+      options: [
+        { id: "agent_workflow", label: "🤖 批准 Agent 开发提 MR" },
+        { id: "human_only", label: "👀 我自己处理" },
+        { id: "cancel_task", label: "关闭忽略" },
+      ],
+    });
+    deps.tasks.update(task.id, {
+      status: "waiting_inbox",
+      strategy: "ask_owner",
+      artifactsMerge: { pendingInboxId: inb.id },
+      logEntry: { event: "waiting_inbox", strategy: "ask_owner", detail: `approval_inbox=${inb.id}` },
+    });
+    if (deps.onInboxCreated) await deps.onInboxCreated([inb.id]);
+    return { task: deps.tasks.getByIdInternal(task.id) ?? task, inboxId: inb.id };
   }
 
   if (input.exit === "create_and_handoff") {

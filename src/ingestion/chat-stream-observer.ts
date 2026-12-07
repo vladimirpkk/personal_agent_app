@@ -38,6 +38,8 @@ const URL_RE = /https?:\/\/[^\s<>()]+/gi;
 const CR_APPROVED_RE = /\b(?:lgtm|approved|ship it)\b|批准|审批通过|已\s*approve|可以合|同意合并/i;
 const CR_CHANGES_RE = /修改意见|改一下|没判空|边界条件|request changes|please fix|建议修改/i;
 const COMPLETED_RE = /\b(?:merged|resolved|done)\b|已合并|已合|已修复|已发|搞定了|已完成/i;
+const SHORT_ACK_RE =
+  /^(?:好的?|收到|明白(?:了)?|知道了?|了解(?:了)?|没问题|行|嗯+|ok|okay|got it|sure|我看一下|我看看|稍等(?:一下)?|等一下|马上看|来了来了(?:[，,]?\s*稍等)?|辛苦了?|谢谢|感谢|thx|thanks)[！!。.~～，,\s]*$/i;
 
 interface PendingChatMessage {
   msgId: string;
@@ -84,7 +86,7 @@ export class ChatStreamIngestionObserver {
 
   constructor(private readonly opts: ChatStreamObserverOptions) {
     this.watchSet = new Set((opts.watchChatIds ?? []).map((s) => s.trim()).filter(Boolean));
-    this.batchDebounceMs = opts.batchDebounceMs ?? 20_000;
+    this.batchDebounceMs = opts.batchDebounceMs ?? 25_000;
     this.contextLookbackLimit = Math.max(0, opts.contextLookbackLimit ?? 12);
   }
 
@@ -381,6 +383,27 @@ export class ChatStreamIngestionObserver {
 
     const firstId = bucket.messages[0]!.msgId;
     const lastId = bucket.messages[bucket.messages.length - 1]!.msgId;
+
+    // Content-based gate: if the entire new burst consists solely of short acknowledgements (e.g. "我看一下", "好的", "收到"),
+    // never spawn a duplicate task card — quietly append a progress log entry to the latest active task in this chat if one exists.
+    const allShortAcks = bucket.messages.every(
+      (m) => m.text.length <= 24 && !/https?:\/\//i.test(m.text) && SHORT_ACK_RE.test(m.text)
+    );
+    if (allShortAcks) {
+      const activeInChat = this.opts.tasks.listActiveInternal?.({ chatId: bucket.chatId, limit: 1 }) ?? [];
+      if (activeInChat.length > 0) {
+        const latest = activeInChat[0]!;
+        const ackSummary = bucket.messages.map((m) => `${m.sender}: ${m.text}`).join(" / ");
+        this.opts.tasks.update(latest.id, {
+          logEntry: {
+            event: "progress_update",
+            detail: `${ackSummary} (msg:${bucket.chatId}:${lastId})`,
+          },
+        });
+      }
+      return;
+    }
+
     const combined = await this.buildConversationPayload(bucket);
 
     try {

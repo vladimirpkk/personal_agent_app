@@ -432,6 +432,35 @@ test("ChatStreamIngestionObserver enriches follow-up bursts with recent chat his
   assert.match(payload, /\[New Messages/);
   assert.match(payload, /Alice \(replying to msgId=m_quoted_old\): 这个辛苦帮忙开一下～/);
   assert.match(payload, /Owner: 来了，马上处理/);
+
+  // Short acknowledgement burst ("我看一下") MUST NOT trigger ingestion, and appends progress to active task in chat!
+  let updatedTaskLog: { id: string; detail: string } | null = null;
+  const ackObserver = new ChatStreamIngestionObserver({
+    policy,
+    tasks: {
+      findActiveByThreadRef: () => [],
+      isSourceIgnored: () => false,
+      listActiveInternal: () => [{ id: "tsk_active_1", title: "更新排查文档" }],
+      update: (id: string, patch: { logEntry?: { detail: string } }) => {
+        updatedTaskLog = { id, detail: patch.logEntry?.detail ?? "" };
+        return null;
+      },
+    } as never,
+    taskRunner: { dispatchEvent: async () => [] } as never,
+    ingestion: {
+      ingest: async () => {
+        throw new Error("Short ack should NEVER invoke ingestion LLM");
+      },
+    } as never,
+    watchInternalDms: true,
+    batchDebounceMs: 60_000,
+  });
+  await ackObserver.handleEvent(makeDm("m_ack_1", "u_owner", "Owner", "我看一下"));
+  await ackObserver.flushAll();
+  ackObserver.stop();
+  assert.ok(updatedTaskLog);
+  assert.equal((updatedTaskLog as { id: string; detail: string }).id, "tsk_active_1");
+  assert.match((updatedTaskLog as { id: string; detail: string }).detail, /Owner: 我看一下/);
 });
 
 async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {

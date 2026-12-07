@@ -39,14 +39,19 @@ export function buildControlledTriageMcpTool(opts: TriageMcpToolOptions): Sessio
     definition: {
       name: "cog_triage_work",
       description:
-        "Record the triage outcome of an investigated work request in this chat. Use ONLY when a real work issue/requirement has been diagnosed: (1) `create_and_run` to log a task and dispatch it via policy/strategy; (2) `create_and_handoff` to log a human task with your partial findings and alert the Owner; (3) `redirect_no_todo` when the issue belongs to another owner so passive extractors do not create a duplicate task.",
+        "Record the triage outcome of an investigated work request in this chat. Use ONLY when a real work issue/requirement has been diagnosed: (1) `create_and_ask_approval` to log a dev/fix task and send a 3-option approval card (Approve Agent Dev+MR / Owner Handles / Ignore) when code/MR needs Owner approval; (2) `create_and_run` to log and execute an already-approved task; (3) `create_and_handoff` to hand a human-only task directly to the Owner; (4) `redirect_no_todo` when the issue belongs to another owner.",
       inputSchema: {
         type: "object",
         properties: {
           exit: {
             type: "string",
-            enum: ["create_and_run", "create_and_handoff", "redirect_no_todo"],
-            description: "Which of the 3 triage exits to execute.",
+            enum: [
+              "create_and_ask_approval",
+              "create_and_run",
+              "create_and_handoff",
+              "redirect_no_todo",
+            ],
+            description: "Which of the 4 triage exits to execute.",
           },
           title: {
             type: "string",
@@ -122,7 +127,44 @@ export function buildControlledTriageMcpTool(opts: TriageMcpToolOptions): Sessio
       }
 
       const title = String(args.title ?? "").trim();
-      if (!title) return mcpError("title is required for create_and_run / create_and_handoff");
+      if (!title) {
+        return mcpError("title is required for create_and_ask_approval / create_and_run / create_and_handoff");
+      }
+
+      if (exit === "create_and_ask_approval") {
+        const findingsSummary = String(args.findingsSummary ?? args.detail ?? "").trim();
+        if (!findingsSummary) {
+          return mcpError("findingsSummary is required for create_and_ask_approval");
+        }
+        const res = await triageWorkItem(
+          {
+            tasks: opts.tasks,
+            inbox: opts.inbox,
+            taskRunner: opts.taskRunner,
+            onInboxCreated: opts.onInboxCreated,
+          },
+          {
+            exit: "create_and_ask_approval",
+            title,
+            detail: typeof args.detail === "string" ? args.detail : undefined,
+            category: typeof args.category === "string" ? args.category : "bugfix",
+            priority: priority ?? "p1",
+            project: typeof args.project === "string" ? args.project : undefined,
+            chatId: opts.chatId,
+            threadRef,
+            sourceRef,
+            ring: opts.ring,
+            findingsSummary,
+          }
+        );
+        return mcpOkJson({
+          ok: true,
+          exit,
+          taskId: res.task?.id ?? null,
+          executor: res.task?.executor ?? "human",
+          inboxId: res.inboxId ?? null,
+        });
+      }
 
       if (exit === "create_and_handoff") {
         const findingsSummary = String(args.findingsSummary ?? args.detail ?? "").trim();

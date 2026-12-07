@@ -337,35 +337,6 @@ export class PersonalAgentApp {
       },
     });
 
-    // Register pluggable Consumption B Task Execution Strategies (generic prep + autonomous workflow)
-    const taskWorkerId = cogCfg.taskWorkerId ?? "codex";
-    this.taskRunner.registerStrategy(
-      createAgentPrepStrategy({
-        runtime: this.runtime,
-        workerId: taskWorkerId,
-        lane: "autonomous",
-      })
-    );
-    this.taskRunner.registerStrategy(
-      createAgentWorkflowStrategy({
-        runtime: this.runtime,
-        workerId: taskWorkerId,
-        lane: "autonomous",
-        onTaskCompleted: async (task, summary) => {
-          await this.feedbackIngestor.recordTaskOutcome({ task, summary });
-        },
-      })
-    );
-    for (const s of cogCfg.extraTaskStrategies ?? []) {
-      this.taskRunner.registerStrategy(s);
-    }
-
-    // Wire OwnerBot mobile Inbox card resolution directly into Block 4 InboxStore
-    this.ownerBot.setInboxResolveHandler(async ({ inboxId, chosenOptionId, respondedBy }) => {
-      const resolved = await this.inbox.resolve(inboxId, { chosenOptionId, respondedBy });
-      return Boolean(resolved);
-    });
-
     const policyConfig = this.resolvePolicyConfig(opts);
     this.policy = new PolicyEngine(policyConfig);
     if (opts.policyFile && fs.existsSync(opts.policyFile)) {
@@ -382,6 +353,48 @@ export class PersonalAgentApp {
       this.localDevGateway = new LocalDevGateway();
       this.gateway = this.localDevGateway;
     }
+
+    // Register pluggable Consumption B Task Execution Strategies (generic prep + autonomous workflow)
+    const taskWorkerId =
+      cogCfg.taskWorkerId ??
+      (this.resolvedWorkers.some((w) => w.id === "agy") ? "agy" : "codex");
+    this.taskRunner.registerStrategy(
+      createAgentPrepStrategy({
+        runtime: this.runtime,
+        workerId: taskWorkerId,
+        lane: "autonomous",
+      })
+    );
+    this.taskRunner.registerStrategy(
+      createAgentWorkflowStrategy({
+        runtime: this.runtime,
+        workerId: taskWorkerId,
+        lane: "autonomous",
+        gateway: this.gateway,
+        ownerNotify: this.ownerBot,
+        onTaskCompleted: async (task, summary) => {
+          await this.feedbackIngestor.recordTaskOutcome({ task, summary });
+        },
+      })
+    );
+    for (const s of cogCfg.extraTaskStrategies ?? []) {
+      this.taskRunner.registerStrategy(s);
+    }
+
+    // Wire OwnerBot mobile Inbox card resolution directly into Block 4 InboxStore
+    this.ownerBot.setInboxResolveHandler(async ({ inboxId, chosenOptionId, respondedBy }) => {
+      if (chosenOptionId === "agent_workflow" || chosenOptionId === "agent") {
+        // Resolve asynchronously so Feishu's 3s card callback ACK returns immediately while background dev runs
+        const item = this.inbox.get(inboxId, buildAccessScope({ audience: "owner_dm" }));
+        if (!item || item.status !== "pending") return false;
+        void this.inbox.resolve(inboxId, { chosenOptionId, respondedBy }).catch((err) => {
+          console.error(`[owner-bot] async inbox resolve failed (${inboxId}):`, err);
+        });
+        return true;
+      }
+      const resolved = await this.inbox.resolve(inboxId, { chosenOptionId, respondedBy });
+      return Boolean(resolved);
+    });
 
     this.chatStreamObserver = new ChatStreamIngestionObserver({
       policy: this.policy,
