@@ -69,6 +69,10 @@ export class ChatStreamIngestionObserver {
 
   async handleEvent(event: InboundMessageEvent): Promise<void> {
     if (event.flags.isGatewayEcho || event.sender.isBot) return;
+    // Never ingest historical `catchup` backfills or stale messages (> 10 minutes old) as live todos/docs
+    if (event.source === "catchup") return;
+    if (event.eventTimeMs > 0 && Date.now() - event.eventTimeMs > 10 * 60_000) return;
+
     const text = (event.message.content ?? "").trim();
     if (!text) return;
 
@@ -91,15 +95,17 @@ export class ChatStreamIngestionObserver {
       ? "owner_private"
       : `chat_local:${chatId}`;
 
-    // 3. Auto-ingest shared URLs (deduped for 60s in-memory + persistent checkpoint)
-    const urls = text.match(URL_RE) ?? [];
-    for (const rawUrl of urls) {
-      const cleanUrl = rawUrl.replace(/[),.;!?]+$/, "");
-      const dedupeKey = `${chatId}:${cleanUrl}`;
-      const lastTs = this.seenUrls.get(dedupeKey) ?? 0;
-      if (Date.now() - lastTs < 60_000) continue;
-      this.seenUrls.set(dedupeKey, Date.now());
-      void this.tryIngestUrl(cleanUrl, ring, chatId, event.sender.name || event.sender.id);
+    // 3. Auto-ingest shared URLs ONLY in Owner self-chat (avoid auto-ingesting random third-party links shared in colleague DMs)
+    if (event.conversation.isSelfChat) {
+      const urls = text.match(URL_RE) ?? [];
+      for (const rawUrl of urls) {
+        const cleanUrl = rawUrl.replace(/[),.;!?]+$/, "");
+        const dedupeKey = `${chatId}:${cleanUrl}`;
+        const lastTs = this.seenUrls.get(dedupeKey) ?? 0;
+        if (Date.now() - lastTs < 60_000) continue;
+        this.seenUrls.set(dedupeKey, Date.now());
+        void this.tryIngestUrl(cleanUrl, ring, chatId, event.sender.name || event.sender.id);
+      }
     }
 
     // 4. Coalesce conversation burst for background extraction
