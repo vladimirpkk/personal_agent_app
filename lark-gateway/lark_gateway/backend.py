@@ -536,7 +536,8 @@ class LarkxTransportBackend:
         image_key: str | None = None,
         file: dict[str, Any] | None = None,
     ) -> str | None:
-        """Create a new top-level topic in a Feishu topic-display group (`isThreadGroupTopic=True`)."""
+        """Create a new top-level topic in a Feishu topic-display group (`isThreadGroupTopic=True`, client version >= 6.10)."""
+        import requests
         from larkx.proto import builders, compose
         from larkx.proto.ids import generate_long_request_id
 
@@ -553,8 +554,34 @@ class LarkxTransportBackend:
         )
         req.isThreadGroupTopic = True
         pkt = builders.wrap_packet(5, req, generate_long_request_id())
+        headers = {
+            "content-type": "application/x-protobuf",
+            "accept": "*/*",
+            "origin": client.auth.region.web_origin,
+            "referer": client.auth.region.web_origin + "/",
+            "user-agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+            ),
+            "x-appid": client.auth.gateway_app_id,
+            "x-command": str(pkt.cmd),
+            "x-command-version": "7.36.0",
+            "x-lgw-os-type": "1",
+            "x-lgw-terminal-type": "2",
+            "x-source": "web",
+            "x-web-version": "4.18.0",
+            "x-request-id": generate_long_request_id(),
+        }
         try:
-            content = client._gateway_post(pkt)
+            resp = requests.post(
+                client.auth.region.gateway_url,
+                headers=headers,
+                cookies=client.auth.cookies,
+                data=pkt.SerializeToString(),
+                timeout=15,
+            )
+            resp.raise_for_status()
+            content = resp.content
         except Exception as exc:
             resp = getattr(exc, "response", None)
             body_preview = ""
