@@ -1,5 +1,6 @@
 from lark_gateway.normalizer import (
     extract_attachments,
+    extract_markdown_content,
     extract_mentioned_user_ids,
     normalize_inbound_message,
     normalize_timestamp_ms,
@@ -170,3 +171,44 @@ def test_self_mention_detected_from_richtext_even_when_push_at_me_false():
         owner_user_id=owner_id,
     )
     assert ev_other_at["flags"]["atMe"] is False
+
+
+def test_markdown_tag49_post_content_is_decoded_and_at_users_extracted():
+    md_text = "@Owner **结论：暂不同意。**\n- 请补齐回归验证"
+    md_bytes = md_text.encode("utf-8")
+    # Encode protobuf field 1 (string) with varint length
+    prop = bytes([0x0A, len(md_bytes)]) + md_bytes
+    content_data = {
+        "title": "",
+        "richText": {
+            "elementIds": ["1"],
+            "elements": {
+                "dictionary": {
+                    "1": {"tag": 49, "property": prop},
+                }
+            },
+        },
+    }
+    assert extract_markdown_content(content_data) == md_text
+
+    ev = normalize_inbound_message(
+        {
+            "msg_id": "m_md49",
+            "chat_id": "c_rd",
+            "chat_type": 2,
+            "scope": "topic",
+            "anchor": "root_1",
+            "msg_type": 2,
+            "msg_type_name": "POST",
+            "from_id": "u_rev",
+            "at_me": False,
+            "create_time": 1700000012,
+            "content": "[富文本]",
+            "content_data": content_data,
+        },
+        seq=11,
+        account_id="acc1",
+        owner_user_id="u_owner_12345",
+    )
+    assert "结论：暂不同意" in ev["message"]["content"]
+    assert "请补齐回归验证" in ev["message"]["content"]

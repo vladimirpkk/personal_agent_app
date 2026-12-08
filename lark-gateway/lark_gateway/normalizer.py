@@ -113,8 +113,52 @@ def _decode_at_property_user_id(prop: Any) -> str:
     return ""
 
 
+def _decode_markdown_property(prop: Any) -> tuple[str, list[str]]:
+    """Decode `(content, atUserIds)` from a Feishu RichText `MARKDOWN` (tag=49) element property."""
+    if isinstance(prop, dict):
+        content = str(prop.get("content") or "")
+        raw_ids = prop.get("atUserIds") or prop.get("at_user_ids") or []
+        at_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
+        return content, at_ids
+    if not isinstance(prop, (bytes, bytearray)) or not prop:
+        return "", []
+    try:
+        from larkx.proto.gateway import _lark_all  # type: ignore
+
+        mp = _lark_all().entities.RichTextElement.MarkdownProperty.FromString(bytes(prop))
+        return str(mp.content or ""), [str(uid) for uid in mp.atUserIds if uid]
+    except Exception:
+        pass
+    # Dependency-free fallback: decode field 1 (content, UTF-8 string)
+    return _decode_at_property_user_id(prop), []
+
+
+def extract_markdown_content(content_data: dict[str, Any] | None) -> str:
+    """Extract markdown body from `tag=49` (`MARKDOWN`) RichText elements (used by Feishu Markdown posts)."""
+    if not isinstance(content_data, dict):
+        return ""
+    rich_text = content_data.get("richText")
+    if not isinstance(rich_text, dict):
+        return ""
+    elements = rich_text.get("elements")
+    if not isinstance(elements, dict):
+        return ""
+    dictionary = elements.get("dictionary")
+    if not isinstance(dictionary, dict):
+        return ""
+    parts: list[str] = []
+    for elem in dictionary.values():
+        if not isinstance(elem, dict):
+            continue
+        if elem.get("tag") in (49, "49", "MARKDOWN"):
+            md_text, _ = _decode_markdown_property(elem.get("property"))
+            if md_text.strip():
+                parts.append(md_text.strip())
+    return "\n".join(parts).strip()
+
+
 def extract_mentioned_user_ids(content_data: dict[str, Any] | None) -> list[str]:
-    """Extract explicitly @-mentioned userIds from decoded Feishu RichText content."""
+    """Extract explicitly @-mentioned userIds from decoded Feishu RichText content (AT & MARKDOWN)."""
     if not isinstance(content_data, dict):
         return []
     rich_text = content_data.get("richText")
@@ -131,11 +175,15 @@ def extract_mentioned_user_ids(content_data: dict[str, Any] | None) -> list[str]
         if not isinstance(elem, dict):
             continue
         tag = elem.get("tag")
-        if tag not in (5, "5", "AT"):
-            continue
-        uid = _decode_at_property_user_id(elem.get("property"))
-        if uid and uid.lower() != "all" and uid not in user_ids:
-            user_ids.append(uid)
+        if tag in (5, "5", "AT"):
+            uid = _decode_at_property_user_id(elem.get("property"))
+            if uid and uid.lower() != "all" and uid not in user_ids:
+                user_ids.append(uid)
+        elif tag in (49, "49", "MARKDOWN"):
+            _, md_uids = _decode_markdown_property(elem.get("property"))
+            for uid in md_uids:
+                if uid and uid.lower() != "all" and uid not in user_ids:
+                    user_ids.append(uid)
     return user_ids
 
 
@@ -191,6 +239,13 @@ def normalize_inbound_message(
     )
     ts_ms = normalize_timestamp_ms(raw.get("create_time"))
 
+    raw_content = str(raw.get("content") or "")
+    if raw_content.strip() in ("", "[富文本]") and content_data:
+        md_fallback = extract_markdown_content(content_data)
+        if md_fallback:
+            title = str(content_data.get("title") or "").strip()
+            raw_content = f"[富文本] {title}\n{md_fallback}".strip() if title else f"[富文本] {md_fallback}"
+
     msg_obj: dict[str, Any] = {
         "msgId": msg_id,
         "chatId": chat_id,
@@ -198,7 +253,7 @@ def normalize_inbound_message(
         "scope": scope,
         "anchor": anchor,
         "msgType": msg_type_name,
-        "content": str(raw.get("content") or ""),
+        "content": raw_content,
     }
     if raw.get("root_id"):
         msg_obj["rootId"] = str(raw["root_id"])
