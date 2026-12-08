@@ -741,6 +741,26 @@ test("ChatStreamIngestionObserver skips group messages handled by foreground int
         profile: "collab_ro",
         ports: ["direct_reply"],
       },
+      {
+        name: "dm_auto",
+        who: ["u_colleague_dm"],
+        where: ["dm"],
+        trigger: "any",
+        mode: "interactive",
+        agent: "agy",
+        profile: "collab_ro",
+        ports: ["direct_reply"],
+      },
+      {
+        name: "owner_self",
+        who: ["owner"],
+        where: ["self"],
+        trigger: "any",
+        mode: "interactive",
+        agent: "agy",
+        profile: "owner",
+        ports: ["direct_reply"],
+      },
     ],
   });
 
@@ -759,6 +779,7 @@ test("ChatStreamIngestionObserver skips group messages handled by foreground int
       },
     } as never,
     watchChatIds: ["oc_rd"],
+    watchInternalDms: true,
     batchDebounceMs: 60_000,
   });
 
@@ -805,12 +826,55 @@ test("ChatStreamIngestionObserver skips group messages handled by foreground int
   await observer.handleEvent(makeGroupMsg("m_at", "t_bug_2", "u_owner", "@Owner 看下这个问题", true));
   // 4. Owner manual reply (no @self, no /g -> OwnerYield path) -> MUST BE CAPTURED passively
   await observer.handleEvent(makeGroupMsg("m_manual", "t_bug_3", "u_owner", "这个我下午自己修完同步你", false));
+  // 5. Configured interactive 1v1 DM -> handled by foreground interactive agent (which can open docs/images) -> MUST NOT double-fire blind passive extractor
+  await observer.handleEvent({
+    ...makeGroupMsg("m_dm_fg", "main", "u_colleague_dm", "https://example.com/docx/abc 这个放量到什么进度了？", false),
+    message: {
+      msgId: "m_dm_fg",
+      chatId: "dm_colleague",
+      chatType: "p2p",
+      scope: "chat",
+      anchor: "main",
+      msgType: "text",
+      content: "https://example.com/docx/abc 这个放量到什么进度了？",
+    },
+    conversation: { name: "Colleague DM", isExternal: false, isSelfChat: false },
+  });
+  // 6. Owner self-chat -> handled by foreground interactive agent -> MUST NOT double-fire blind passive extractor
+  await observer.handleEvent({
+    ...makeGroupMsg("m_self_fg", "main", "u_owner", "帮我看下这个链接为什么漏吐", false),
+    message: {
+      msgId: "m_self_fg",
+      chatId: "dm_self",
+      chatType: "p2p",
+      scope: "chat",
+      anchor: "main",
+      msgType: "text",
+      content: "帮我看下这个链接为什么漏吐",
+    },
+    conversation: { name: "Self Chat", isExternal: false, isSelfChat: true },
+  });
+  // 7. Unconfigured internal DM (not handled by foreground) -> MUST BE CAPTURED passively
+  await observer.handleEvent({
+    ...makeGroupMsg("m_dm_bg", "main", "u_other_dm", "麻烦帮忙确认下下周上线排期", false),
+    message: {
+      msgId: "m_dm_bg",
+      chatId: "dm_other",
+      chatType: "p2p",
+      scope: "chat",
+      anchor: "main",
+      msgType: "text",
+      content: "麻烦帮忙确认下下周上线排期",
+    },
+    conversation: { name: "Other DM", isExternal: false, isSelfChat: false },
+  });
 
   await observer.flushAll();
   observer.stop();
 
-  assert.equal(ingestedPayloads.length, 1, "Only Owner manual non-interactive group reply should be passively ingested");
-  assert.ok(ingestedPayloads[0]!.includes("这个我下午自己修完同步你"));
+  assert.equal(ingestedPayloads.length, 2, "Only Owner manual group reply + unhandled DM should be passively ingested");
+  assert.ok(ingestedPayloads.some((p) => p.includes("这个我下午自己修完同步你")));
+  assert.ok(ingestedPayloads.some((p) => p.includes("麻烦帮忙确认下下周上线排期")));
 });
 
 test("agent_workflow stays silent on normal delivered completion and alerts only on unsent/failure/mid-text CANNOT_DO", async () => {

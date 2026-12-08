@@ -126,40 +126,31 @@ export class ChatStreamIngestionObserver {
     if (!this.isChatWatched(event)) return;
     if (this.opts.tasks.isSourceIgnored(sourceRef)) return;
 
-    // 2b. In watched group chats:
-    // - Never run passive extraction on messages ALREADY handled by a live interactive Agent turn
-    //   (e.g. @me, /g, /o, or active topicPresence), because the foreground Agent owns diagnosis &
-    //   will call `cog_triage_work` with full root cause when needed (preventing premature cards!).
-    // - Also ignore teammates' unrelated chatter/CRs where Owner is not involved at all.
-    // - Only passively capture Owner's OWN manual replies in watched groups (where OwnerYield
-    //   suppressed the foreground Agent, e.g. Owner manually promising a follow-up).
+    // 2b. Never run blind passive extraction (`codex-extractor`, which cannot open Feishu docs/images)
+    // on messages ALREADY handled by a live foreground interactive Agent turn (group @me/topic,
+    // configured 1v1 DMs, or Owner self-chat). The foreground Agent owns reading docs/images/logs
+    // and calling `cog_triage_work` accurately — preventing premature or hallucinated todos!
+    // In watched group chats, also ignore teammates' unrelated chatter/CRs; only passively capture
+    // Owner's own manual replies (OwnerYield path).
     const isGroupChat =
       event.message.chatType === "group" || event.message.chatType === "topic_group";
-    if (isGroupChat) {
-      const ownerIds = this.opts.policy.getConfig().ownerIds ?? [];
-      const isOwnerSender = event.sender.isSelfAccount || ownerIds.includes(event.sender.id);
-      const hasCommand = Boolean(
-        this.opts.policy.extractMatchingCommand(text, Boolean(event.flags.atMe))
-      );
-      const hasTopicPresence = Boolean(
-        this.opts.isTopicActive?.(event.accountId, chatId, anchor) ||
-          (threadKey !== anchor && this.opts.isTopicActive?.(event.accountId, chatId, threadKey))
-      );
-      const triggersOwnerInteractive = isOwnerSender && (hasCommand || Boolean(event.flags.atMe));
-      const evalRes = this.opts.policy.evaluate(event, { topicPresence: hasTopicPresence });
-      const handledByForeground =
-        evalRes.grant.verdict === "allow" &&
-        evalRes.grant.executionMode === "interactive" &&
-        !evalRes.grant.stealth &&
-        (!isOwnerSender || triggersOwnerInteractive);
-      if (handledByForeground) {
-        return;
-      }
-      // If not handled by foreground, only watch when Owner manually spoke (OwnerYield path)
-      if (!isOwnerSender) {
-        return;
-      }
-    }
+    const ownerIds = this.opts.policy.getConfig().ownerIds ?? [];
+    const isOwnerSender = event.sender.isSelfAccount || ownerIds.includes(event.sender.id);
+    const hasCommand = Boolean(
+      this.opts.policy.extractMatchingCommand(text, Boolean(event.flags.atMe))
+    );
+    const hasTopicPresence = Boolean(
+      this.opts.isTopicActive?.(event.accountId, chatId, anchor) ||
+        (threadKey !== anchor && this.opts.isTopicActive?.(event.accountId, chatId, threadKey))
+    );
+    const triggersOwnerInteractive =
+      isOwnerSender && (Boolean(event.conversation.isSelfChat) || hasCommand || Boolean(event.flags.atMe));
+    const evalRes = this.opts.policy.evaluate(event, { topicPresence: hasTopicPresence });
+    const handledByForeground =
+      evalRes.grant.verdict === "allow" &&
+      evalRes.grant.executionMode === "interactive" &&
+      !evalRes.grant.stealth &&
+      (!isOwnerSender || triggersOwnerInteractive);
 
     const ring: VisibilityRing = event.conversation.isSelfChat
       ? "owner_private"
@@ -176,6 +167,13 @@ export class ChatStreamIngestionObserver {
         this.seenUrls.set(dedupeKey, Date.now());
         void this.tryIngestUrl(cleanUrl, ring, chatId, event.sender.name || event.sender.id);
       }
+    }
+
+    if (handledByForeground) {
+      return;
+    }
+    if (isGroupChat && !isOwnerSender) {
+      return;
     }
 
     // 4. Coalesce conversation burst by actual conversation anchor (so quote-replies inside main stay with main context)
