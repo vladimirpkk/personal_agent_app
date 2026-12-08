@@ -126,9 +126,13 @@ export class ChatStreamIngestionObserver {
     if (!this.isChatWatched(event)) return;
     if (this.opts.tasks.isSourceIgnored(sourceRef)) return;
 
-    // 2b. In watched group chats, ONLY passively ingest messages/threads involving Owner
-    // (@me, owner speaking, explicit /g /o command, bound active task, or active topicPresence).
-    // This prevents teammates' unrelated CRs/chatter in an R&D group from spamming Owner's Inbox!
+    // 2b. In watched group chats:
+    // - Never run passive extraction on messages ALREADY handled by a live interactive Agent turn
+    //   (e.g. @me, /g, /o, or active topicPresence), because the foreground Agent owns diagnosis &
+    //   will call `cog_triage_work` with full root cause when needed (preventing premature cards!).
+    // - Also ignore teammates' unrelated chatter/CRs where Owner is not involved at all.
+    // - Only passively capture Owner's OWN manual replies in watched groups (where OwnerYield
+    //   suppressed the foreground Agent, e.g. Owner manually promising a follow-up).
     const isGroupChat =
       event.message.chatType === "group" || event.message.chatType === "topic_group";
     if (isGroupChat) {
@@ -137,15 +141,22 @@ export class ChatStreamIngestionObserver {
       const hasCommand = Boolean(
         this.opts.policy.extractMatchingCommand(text, Boolean(event.flags.atMe))
       );
-      const hasBoundTask =
-        this.opts.tasks.findActiveByThreadRef(threadRef).length > 0 ||
-        (anchor !== threadKey &&
-          this.opts.tasks.findActiveByThreadRef(`${chatId}:${anchor}`).length > 0);
       const hasTopicPresence = Boolean(
         this.opts.isTopicActive?.(event.accountId, chatId, anchor) ||
           (threadKey !== anchor && this.opts.isTopicActive?.(event.accountId, chatId, threadKey))
       );
-      if (!event.flags.atMe && !isOwnerSender && !hasCommand && !hasBoundTask && !hasTopicPresence) {
+      const triggersOwnerInteractive = isOwnerSender && (hasCommand || Boolean(event.flags.atMe));
+      const evalRes = this.opts.policy.evaluate(event, { topicPresence: hasTopicPresence });
+      const handledByForeground =
+        evalRes.grant.verdict === "allow" &&
+        evalRes.grant.executionMode === "interactive" &&
+        !evalRes.grant.stealth &&
+        (!isOwnerSender || triggersOwnerInteractive);
+      if (handledByForeground) {
+        return;
+      }
+      // If not handled by foreground, only watch when Owner manually spoke (OwnerYield path)
+      if (!isOwnerSender) {
         return;
       }
     }

@@ -123,6 +123,7 @@ class LarkxTransportBackend:
         # Lightweight in-memory metadata caches
         self._user_names: dict[tuple[str, str], str] = {}
         self._chat_meta_cache: dict[str, dict[str, Any]] = {}
+        self._topic_display_cache: dict[str, bool] = {}
         self._dm_chat_by_user: dict[str, str] = {}
         self._qr_sessions: dict[str, dict[str, Any]] = {}
         self._qr_tasks: dict[str, asyncio.Task[None]] = {}
@@ -499,6 +500,82 @@ class LarkxTransportBackend:
         self._user_names[key] = resolved
         return resolved
 
+    async def _is_topic_display_chat(self, chat_id: str) -> bool:
+        """Detect Feishu topic-mode groups, including newer groups where chatMode=1
+        but chatEntitySetting.chatDisplayModeSetting=2 (THREAD)."""
+        cid = str(chat_id)
+        if cid in self._topic_display_cache:
+            return self._topic_display_cache[cid]
+        is_topic = False
+        if self._client is not None:
+            try:
+                from larkx.proto import decoders
+
+                info = await asyncio.to_thread(self._client.get_chat_info, cid)
+                if isinstance(info, dict):
+                    setting = info.get("chatEntitySetting")
+                    display_mode = (
+                        setting.get("chatDisplayModeSetting") if isinstance(setting, dict) else None
+                    )
+                    is_topic = bool(
+                        display_mode in (2, "2", "THREAD") or decoders.is_thread_chat(info)
+                    )
+            except Exception as exc:
+                logger.debug(f"_is_topic_display_chat({cid}) lookup failed: {exc}")
+        self._topic_display_cache[cid] = is_topic
+        return is_topic
+
+    def _send_topic_root_sync(
+        self,
+        client: Any,
+        chat_id: str,
+        *,
+        text: str | None = None,
+        markdown: str | None = None,
+        mentions: list[dict[str, str]] | None = None,
+        image_key: str | None = None,
+        file: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Create a new top-level topic in a Feishu topic-display group (`isThreadGroupTopic=True`)."""
+        from larkx.proto import builders, compose
+        from larkx.proto.ids import generate_long_request_id
+
+        req = compose.message_request(
+            str(chat_id),
+            text=text,
+            markdown=markdown,
+            mentions=mentions or (),
+            image_key=image_key,
+            file=file,
+            root_id=None,
+            thread_chat=True,
+            quote=False,
+        )
+        req.isThreadGroupTopic = True
+        pkt = builders.wrap_packet(5, req, generate_long_request_id())
+        try:
+            content = client._gateway_post(pkt)
+        except Exception as exc:
+            resp = getattr(exc, "response", None)
+            body_preview = ""
+            if resp is not None:
+                try:
+                    raw_body = resp.content or b""
+                    body_preview = f" status={resp.status_code} body={raw_body[:200]!r}"
+                except Exception:
+                    pass
+            logger.error(f"topic-root send failed chat={chat_id}: {exc}{body_preview}")
+            return None
+        try:
+            msg_id = builders.decode_put_message_response(content)
+        except Exception as exc:
+            logger.error(f"topic-root response decode failed chat={chat_id}: {exc}")
+            return None
+        if not msg_id or str(msg_id).startswith("-"):
+            logger.error(f"topic-root send rejected chat={chat_id}: msg_id={msg_id!r}")
+            return None
+        return str(msg_id)
+
     # -------------------- Outbound & Query Operations --------------------
 
     async def send_message(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -541,6 +618,9 @@ class LarkxTransportBackend:
         image_path = payload.get("imagePath")
         file_path = payload.get("filePath")
         mark_agent = payload.get("markAgentSent", True) is not False
+        use_topic_root = (
+            not root_id and not quote_id and await self._is_topic_display_chat(chat_id)
+        )
 
         msg_id: str | None = None
         try:
@@ -548,36 +628,82 @@ class LarkxTransportBackend:
                 from larkx.media import upload_image
 
                 image_key = await asyncio.to_thread(upload_image, self._auth, str(image_path))
-                msg_id = await asyncio.to_thread(
-                    client.send,
-                    chat_id,
-                    image_key=image_key,
-                    root_id=root_id,
-                    quote_id=quote_id,
-                )
+                if use_topic_root:
+                    msg_id = await asyncio.to_thread(
+                        self._send_topic_root_sync, client, chat_id, image_key=image_key
+                    )
+                else:
+                    msg_id = await asyncio.to_thread(
+                        client.send,
+                        chat_id,
+                        image_key=image_key,
+                        root_id=root_id,
+                        quote_id=quote_id,
+                    )
             elif file_path:
                 from larkx.media import upload_file
 
                 file_meta = await asyncio.to_thread(upload_file, self._auth, str(file_path))
-                msg_id = await asyncio.to_thread(
-                    client.send,
-                    chat_id,
-                    file=file_meta,
-                    root_id=root_id,
-                    quote_id=quote_id,
-                )
-            else:
-                if use_markdown:
+                if use_topic_root:
+                    msg_id = await asyncio.to_thread(
+                        self._send_topic_root_sync, client, chat_id, file=file_meta
+                    )
+                else:
                     msg_id = await asyncio.to_thread(
                         client.send,
                         chat_id,
-                        markdown=text,
-                        mentions=mentions,
+                        file=file_meta,
                         root_id=root_id,
                         quote_id=quote_id,
                     )
+            else:
+                if use_markdown:
+                    if use_topic_root:
+                        msg_id = await asyncio.to_thread(
+                            self._send_topic_root_sync,
+                            client,
+                            chat_id,
+                            markdown=text,
+                            mentions=mentions,
+                        )
+                    else:
+                        msg_id = await asyncio.to_thread(
+                            client.send,
+                            chat_id,
+                            markdown=text,
+                            mentions=mentions,
+                            root_id=root_id,
+                            quote_id=quote_id,
+                        )
                     if not msg_id:
                         logger.warning(f"Markdown send failed for chat={chat_id}; falling back to plain text")
+                        if use_topic_root:
+                            msg_id = await asyncio.to_thread(
+                                self._send_topic_root_sync,
+                                client,
+                                chat_id,
+                                text=text,
+                                mentions=mentions,
+                            )
+                        else:
+                            msg_id = await asyncio.to_thread(
+                                client.send,
+                                chat_id,
+                                text=text,
+                                mentions=mentions,
+                                root_id=root_id,
+                                quote_id=quote_id,
+                            )
+                else:
+                    if use_topic_root:
+                        msg_id = await asyncio.to_thread(
+                            self._send_topic_root_sync,
+                            client,
+                            chat_id,
+                            text=text,
+                            mentions=mentions,
+                        )
+                    else:
                         msg_id = await asyncio.to_thread(
                             client.send,
                             chat_id,
@@ -586,15 +712,6 @@ class LarkxTransportBackend:
                             root_id=root_id,
                             quote_id=quote_id,
                         )
-                else:
-                    msg_id = await asyncio.to_thread(
-                        client.send,
-                        chat_id,
-                        text=text,
-                        mentions=mentions,
-                        root_id=root_id,
-                        quote_id=quote_id,
-                    )
         except Exception as exc:
             logger.error(f"send_message error chat={chat_id}: {exc}")
             return {"delivered": False, "notDelivered": False, "errorCode": str(exc)}

@@ -328,6 +328,14 @@ export class PersonalAgentApp {
       fetchers,
       policy: resolvedIngestionPolicy,
       auditStore: this.runtime.audit,
+      onTaskApprovedForAgent: async (taskId) => {
+        const after = await this.taskRunner.runTask(taskId);
+        const pendingInboxId =
+          typeof after?.artifacts.pendingInboxId === "string"
+            ? after.artifacts.pendingInboxId
+            : "";
+        if (pendingInboxId) await this.notifyNewInboxItems([pendingInboxId]);
+      },
     });
 
     this.feedbackIngestor = new FeedbackIngestor({
@@ -429,7 +437,11 @@ export class PersonalAgentApp {
 
     // Wire OwnerBot mobile Inbox card resolution directly into Block 4 InboxStore
     this.ownerBot.setInboxResolveHandler(async ({ inboxId, chosenOptionId, respondedBy }) => {
-      if (chosenOptionId === "agent_workflow" || chosenOptionId === "agent") {
+      if (
+        chosenOptionId === "agent_workflow" ||
+        chosenOptionId === "agent" ||
+        chosenOptionId === "approve_task_agent"
+      ) {
         // Resolve asynchronously so Feishu's 3s card callback ACK returns immediately while background dev runs
         const item = this.inbox.get(inboxId, buildAccessScope({ audience: "owner_dm" }));
         if (!item || item.status !== "pending") return false;

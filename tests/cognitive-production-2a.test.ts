@@ -276,7 +276,8 @@ test("Stage 2A: Owner /remember /todo /ingest commands, non-owner blocking, and 
       stats: { wiki: { pages: number }; tasksByStatus: Record<string, number> };
     };
     assert.equal(stats.wiki.pages, 1);
-    assert.equal(stats.tasksByStatus.open, 2);
+    assert.equal(stats.tasksByStatus.open, 1);
+    assert.equal(stats.tasksByStatus.waiting_external, 1);
   } finally {
     await app.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

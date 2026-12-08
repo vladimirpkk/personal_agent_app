@@ -714,7 +714,7 @@ rules:
   }
 });
 
-test("ChatStreamIngestionObserver watches R&D groups ONLY on owner-involved messages/threads", async () => {
+test("ChatStreamIngestionObserver skips group messages handled by foreground interactive agent, ignores unrelated peer chatter, and captures manual owner replies", async () => {
   const ingestedPayloads: string[] = [];
   const policy = new PolicyEngine({
     ownerIds: ["u_owner"],
@@ -725,6 +725,16 @@ test("ChatStreamIngestionObserver watches R&D groups ONLY on owner-involved mess
         who: ["*"],
         where: ["oc_rd"],
         trigger: "command:/g",
+        mode: "interactive",
+        agent: "agy",
+        profile: "collab_ro",
+        ports: ["direct_reply"],
+      },
+      {
+        name: "rd_mention",
+        who: ["*"],
+        where: ["oc_rd"],
+        trigger: "mention_only",
         mode: "interactive",
         agent: "agy",
         profile: "collab_ro",
@@ -786,20 +796,20 @@ test("ChatStreamIngestionObserver watches R&D groups ONLY on owner-involved mess
     flags: { atMe, isGatewayEcho: false },
   });
 
-  // 1. Unrelated teammate CR chatter (not @me, not owner, no /g) -> MUST BE IGNORED
+  // 1. Unrelated teammate CR chatter -> MUST BE IGNORED
   await observer.handleEvent(makeGroupMsg("m_peer", "t_other", "u_peer_a", "@PeerB 请复核 !1038", false));
-  // 2. Colleague /g command -> MUST BE INGESTED
+  // 2. Colleague /g command -> handled by foreground interactive agent -> MUST NOT double-fire passive extractor
   await observer.handleEvent(makeGroupMsg("m_cmd", "t_bug_1", "u_peer_b", "/g 看下这个线上 bug", false));
-  // 3. Colleague @me -> MUST BE INGESTED
-  await observer.handleEvent(makeGroupMsg("m_at", "t_bug_2", "u_peer_a", "@Owner 辛苦看下这个表格截断问题", true));
+  // 3. Owner @self -> handled by foreground interactive agent -> MUST NOT double-fire passive extractor
+  await observer.handleEvent(makeGroupMsg("m_at", "t_bug_2", "u_owner", "@Owner 看下这个问题", true));
+  // 4. Owner manual reply (no @self, no /g -> OwnerYield path) -> MUST BE CAPTURED passively
+  await observer.handleEvent(makeGroupMsg("m_manual", "t_bug_3", "u_owner", "这个我下午自己修完同步你", false));
 
   await observer.flushAll();
   observer.stop();
 
-  assert.equal(ingestedPayloads.length, 2, "Only owner-involved group threads should be ingested");
-  assert.ok(ingestedPayloads.some((p) => p.includes("看下这个线上 bug")));
-  assert.ok(ingestedPayloads.some((p) => p.includes("表格截断问题")));
-  assert.ok(!ingestedPayloads.some((p) => p.includes("!1038")));
+  assert.equal(ingestedPayloads.length, 1, "Only Owner manual non-interactive group reply should be passively ingested");
+  assert.ok(ingestedPayloads[0]!.includes("这个我下午自己修完同步你"));
 });
 
 async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {

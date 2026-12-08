@@ -135,7 +135,15 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
         task.threadRef && task.threadRef.includes(":")
           ? task.threadRef.slice(task.threadRef.indexOf(":") + 1) || "main"
           : "main";
+      const alreadyInCrThread = Boolean(
+        originChatId &&
+          primaryCrGroup &&
+          originChatId === primaryCrGroup &&
+          defaultAnchor !== "main"
+      );
+      let sendAttemptCount = 0;
       let sentToChatCount = 0;
+      let lastSendError = "";
       let createdCrThreadRef: string | undefined =
         typeof task.artifacts.crThreadRef === "string" ? task.artifacts.crThreadRef : undefined;
 
@@ -193,18 +201,22 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
               createdCrThreadRef && createdCrThreadRef.startsWith(`${destChatId}:`)
                 ? createdCrThreadRef.slice(destChatId.length + 1)
                 : "";
+            // If this task ALREADY originated inside an active thread of the CR group, stay inside that thread
+            // instead of splitting into a duplicate top-level topic.
             const replyMode: "plain" | "thread" =
-              args.reply_mode === "plain"
-                ? "plain"
-                : existingCrAnchor
-                  ? "thread"
-                  : isCrossChat
-                    ? "plain"
-                    : args.reply_mode === "thread"
-                      ? "thread"
-                      : defaultAnchor !== "main"
+              alreadyInCrThread && destChatId === originChatId
+                ? "thread"
+                : args.reply_mode === "plain"
+                  ? "plain"
+                  : existingCrAnchor
+                    ? "thread"
+                    : isCrossChat
+                      ? "plain"
+                      : args.reply_mode === "thread"
                         ? "thread"
-                        : "plain";
+                        : defaultAnchor !== "main"
+                          ? "thread"
+                          : "plain";
             const destAnchor =
               replyMode === "plain" ? "main" : existingCrAnchor || defaultAnchor;
 
@@ -216,7 +228,7 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
                 name: typeof m.name === "string" ? m.name.trim() : undefined,
               }))
               .filter((m) => m.userId.length > 0);
-            sentToChatCount += 1;
+            sendAttemptCount += 1;
             const res = await gw.sendMessage({
               chatId: destChatId,
               anchor: destAnchor,
@@ -224,9 +236,15 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
               format: resolveOutboundFormat(text),
               text,
               mentions: mentions.length > 0 ? mentions : undefined,
-              idempotencyKey: `task:${task.id}:send:${sentToChatCount}`,
+              idempotencyKey: `task:${task.id}:send:${sendAttemptCount}`,
               markAgentSent: true,
             });
+            if (res.delivered) {
+              sentToChatCount += 1;
+              lastSendError = "";
+            } else {
+              lastSendError = res.errorCode ?? "send_failed";
+            }
             if (res.delivered && res.msgId && replyMode === "plain" && isCrGroup) {
               opts.onTopicCreated?.(destChatId, res.msgId);
               createdCrThreadRef = `${destChatId}:${res.msgId}`;
@@ -298,7 +316,9 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
               primaryCrGroup
                 ? createdCrThreadRef
                   ? `CR follow-up workflow: an active CR topic already exists (${createdCrThreadRef}). After addressing reviewer feedback and pushing updates, reply inside that existing CR topic using \`send_message(target_chat_id="${primaryCrGroup}", reply_mode="thread", mentions=...)\` — do NOT open a duplicate CR topic.`
-                  : `CR workflow: after tests pass and the MR is created, call \`list_chat_members(chat_id="${primaryCrGroup}")\` to fetch reviewer user_ids and call \`send_message(target_chat_id="${primaryCrGroup}", reply_mode="plain", mentions=...)\` to open a dedicated CR topic in the R&D CR group (unless the task is already in an active CR thread in that group, in which case reply in that thread). Do NOT send a premature "all done" message to the original requester before CR & merge complete.`
+                  : alreadyInCrThread
+                    ? `CR workflow: this task ALREADY lives in an active thread of the R&D CR group (${originThreadRef}). After tests pass and the MR is created, call \`list_chat_members(chat_id="${primaryCrGroup}")\` and \`send_message(target_chat_id="${primaryCrGroup}", reply_mode="thread", mentions=...)\` to post the MR link & summary directly inside THIS existing thread.`
+                    : `CR workflow: after tests pass and the MR is created, call \`list_chat_members(chat_id="${primaryCrGroup}")\` to fetch reviewer user_ids and call \`send_message(target_chat_id="${primaryCrGroup}", reply_mode="plain", mentions=...)\` to open a dedicated CR topic in the R&D CR group. Do NOT send a premature "all done" message to the original requester before CR & merge complete.`
                 : tools.length > 0
                   ? "When your MR and verification are ready, call `send_message` (and `list_chat_members` for real @mentions if reviewers are specified) to sync the result back to the original chat thread."
                   : "",
@@ -349,8 +369,16 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
         };
       }
 
-      const mrMatch = out.match(/https?:\/\/\S+(?:merge_requests|pull|mr)\S*/i);
+      const mrMatch = out.match(
+        /https?:\/\/[^\s<>()（）\[\]【】，。,;；"'`]+(?:merge_requests|pull|mr)[^\s<>()（）\[\]【】，。,;；"'`]*/i
+      );
       if (opts.ownerNotify) {
+        const deliveryLine =
+          sentToChatCount > 0
+            ? `已成功向群/话题发出 ${sentToChatCount} 条同步消息`
+            : sendAttemptCount > 0
+              ? `⚠️ 尝试发群通知失败（${lastSendError || "send_failed"}），**尚未发到原话题/研发群**，请核对后补发：`
+              : "尚未向群里发消息，请核对下方摘要：";
         void opts.ownerNotify
           .notify({
             kind: "whisper",
@@ -358,7 +386,7 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
             body: [
               mrMatch ? `MR: ${mrMatch[0]}` : "",
               createdCrThreadRef ? `已在研发群新开 CR 话题: ${createdCrThreadRef}` : "",
-              sentToChatCount > 0 ? `已发出 ${sentToChatCount} 条同步消息` : "尚未向群里发消息，请核对下方摘要：",
+              deliveryLine,
               out.slice(0, 600),
             ]
               .filter(Boolean)
