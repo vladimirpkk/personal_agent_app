@@ -14,6 +14,7 @@ import type {
 import { buildAccessScope, parseTaskPolicyYaml } from "agent-framework-acp/presets/cognitive-memory";
 import { PolicyEngine, type ContextMessageItem, type InboundMessageEvent } from "agent-framework-acp/presets/chat-proxy";
 import { PersonalAgentApp } from "../src/app.js";
+import { createAgentWorkflowStrategy } from "../src/consumption/task-strategies.js";
 import { ChatStreamIngestionObserver } from "../src/ingestion/chat-stream-observer.js";
 
 class FullE2EMockAcp implements AcpBackend {
@@ -810,6 +811,100 @@ test("ChatStreamIngestionObserver skips group messages handled by foreground int
 
   assert.equal(ingestedPayloads.length, 1, "Only Owner manual non-interactive group reply should be passively ingested");
   assert.ok(ingestedPayloads[0]!.includes("这个我下午自己修完同步你"));
+});
+
+test("agent_workflow stays silent on normal delivered completion and alerts only on unsent/failure/mid-text CANNOT_DO", async () => {
+  const notifications: Array<{ kind: string; title: string; body: string }> = [];
+  const ownerNotify = {
+    notify: async (n: { kind: string; title: string; body: string }) => {
+      notifications.push(n);
+      return {};
+    },
+  };
+  const gateway = {
+    sendMessage: async () => ({ delivered: true, msgId: "m_cr_1" }),
+  } as never;
+  const dummyCtx = {} as never;
+
+  const makeTask = (id: string) =>
+    ({
+      id,
+      title: `Task ${id}`,
+      category: "knowledge_bug",
+      priority: "p1",
+      chatId: "oc_rd",
+      threadRef: "oc_rd:root_1",
+      artifacts: {},
+    }) as never;
+
+  // Case 1: Delivered to chat + no CANNOT_DO -> 0 OwnerBot whisper cards
+  const stratSilent = createAgentWorkflowStrategy({
+    workerId: "codex",
+    gateway,
+    ownerNotify,
+    runtime: {
+      runTurn: async (req: { tools?: Array<{ definition: { name: string }; handler: (a: Record<string, unknown>) => Promise<unknown> }> }) => {
+        const sendTool = req.tools?.find((t) => t.definition.name === "send_message");
+        assert.ok(sendTool, "Expected send_message tool");
+        await sendTool.handler({ text: "CR ready https://code.example.com/mr/1" });
+        return { status: "completed", assistantText: "已完成并同步群里，MR: https://code.example.com/mr/1" };
+      },
+    } as never,
+  });
+  const r1 = await stratSilent.execute(makeTask("t_ok"), dummyCtx);
+  assert.equal(r1.kind, "waiting_external");
+  assert.equal(notifications.length, 0, "Normal delivered completion must NOT emit whisper card");
+
+  // Case 2: Mid-text CANNOT_DO without MR -> handoff to human_only
+  const stratCannotDoNoMr = createAgentWorkflowStrategy({
+    workerId: "codex",
+    gateway,
+    ownerNotify,
+    runtime: {
+      runTurn: async () => ({
+        status: "completed",
+        assistantText: "已核对仓库并定位问题。 CANNOT_DO: 缺少生产权限无法继续，请主人接手。",
+      }),
+    } as never,
+  });
+  const r2 = await stratCannotDoNoMr.execute(makeTask("t_blocked"), dummyCtx);
+  assert.equal(r2.kind, "handoff");
+  assert.equal(r2.targetStrategy, "human_only");
+  assert.equal(notifications.length, 0);
+
+  // Case 3: Mid-text CANNOT_DO with MR created -> waiting_external + 1 blocker alert card
+  const stratCannotDoWithMr = createAgentWorkflowStrategy({
+    workerId: "codex",
+    gateway,
+    ownerNotify,
+    runtime: {
+      runTurn: async () => ({
+        status: "completed",
+        assistantText: "静态检查通过。 CANNOT_DO: MR https://code.example.com/mr/2 已推送，但测试机 E2E 未完成。",
+      }),
+    } as never,
+  });
+  const r3 = await stratCannotDoWithMr.execute(makeTask("t_partial"), dummyCtx);
+  assert.equal(r3.kind, "waiting_external");
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0]!.title, /有阻断需核对/);
+
+  // Case 4: Completed without calling send_message -> 1 unsent alert card
+  const stratUnsent = createAgentWorkflowStrategy({
+    workerId: "codex",
+    gateway,
+    ownerNotify,
+    runtime: {
+      runTurn: async () => ({
+        status: "completed",
+        assistantText: "已提 MR https://code.example.com/mr/3 但忘记调 send_message",
+      }),
+    } as never,
+  });
+  const r4 = await stratUnsent.execute(makeTask("t_unsent"), dummyCtx);
+  assert.equal(r4.kind, "waiting_external");
+  assert.equal(notifications.length, 2);
+  assert.match(notifications[1]!.title, /尚未同步群聊/);
 });
 
 async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {

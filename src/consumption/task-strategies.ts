@@ -352,8 +352,13 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
         return { kind: "failed", error: res.error ?? `turn_${res.status}` };
       }
 
-      if (/^CANNOT_DO:/i.test(out)) {
-        const findings = out.replace(/^CANNOT_DO:\s*/i, "").trim();
+      const cannotDoMatch = out.match(/(?:^|[\r\n\s])CANNOT_DO:\s*([\s\S]*)/i);
+      const mrMatch = out.match(
+        /https?:\/\/[^\s<>()（）\[\]【】，。,;；"'`]+(?:merge_requests|pull|mr)[^\s<>()（）\[\]【】，。,;；"'`]*/i
+      );
+
+      if (cannotDoMatch && !mrMatch) {
+        const findings = (cannotDoMatch[1] ?? out).trim();
         return {
           kind: "handoff",
           targetStrategy: "human_only",
@@ -369,25 +374,33 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
         };
       }
 
-      const mrMatch = out.match(
-        /https?:\/\/[^\s<>()（）\[\]【】，。,;；"'`]+(?:merge_requests|pull|mr)[^\s<>()（）\[\]【】，。,;；"'`]*/i
-      );
-      if (opts.ownerNotify) {
+      // Stay silent on normal completion when the CR / sync message was already delivered to chat.
+      // Only whisper Owner on genuine exceptions: mid-text CANNOT_DO blocker, send failure, or unsent summary.
+      const needsOwnerAlert = Boolean(cannotDoMatch) || sentToChatCount === 0;
+      if (opts.ownerNotify && needsOwnerAlert) {
+        const title = cannotDoMatch
+          ? `后台开发任务有阻断需核对：${task.title}`
+          : sendAttemptCount > 0
+            ? `后台开发任务群同步发送失败：${task.title}`
+            : `后台开发任务尚未同步群聊：${task.title}`;
         const deliveryLine =
           sentToChatCount > 0
-            ? `已成功向群/话题发出 ${sentToChatCount} 条同步消息`
+            ? `已向群/话题发出 ${sentToChatCount} 条同步消息，但仍有未完成阻断项：`
             : sendAttemptCount > 0
               ? `⚠️ 尝试发群通知失败（${lastSendError || "send_failed"}），**尚未发到原话题/研发群**，请核对后补发：`
               : "尚未向群里发消息，请核对下方摘要：";
+        const bodyExcerpt = cannotDoMatch
+          ? (cannotDoMatch[1] ?? out).trim().slice(0, 600)
+          : out.slice(0, 600);
         void opts.ownerNotify
           .notify({
             kind: "whisper",
-            title: `后台开发任务已执行完毕：${task.title}`,
+            title,
             body: [
               mrMatch ? `MR: ${mrMatch[0]}` : "",
               createdCrThreadRef ? `已在研发群新开 CR 话题: ${createdCrThreadRef}` : "",
               deliveryLine,
-              out.slice(0, 600),
+              bodyExcerpt,
             ]
               .filter(Boolean)
               .join("\n"),
