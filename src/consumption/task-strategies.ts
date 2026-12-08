@@ -800,18 +800,18 @@ export async function triageWorkItem(
         return { task: updated ?? existing, inboxId: existingAsk.id };
       }
 
-      // Reuse the same task record (do NOT create a duplicate task for the same MR/thread)
+      // Reuse the same task record (do NOT create a duplicate task for the same MR/thread).
+      // Approval card ONLY authorizes whether Agent may execute the next action — NEVER cancels the business todo!
       const inb = deps.inbox.create({
         kind: "ask_decision",
-        title: `请审批后续修改：${input.title}`,
+        title: `请审批 Agent 后续操作：${input.title}`,
         summary: input.findingsSummary,
         parentTaskId: existing.id,
         chatId: input.chatId ?? existing.chatId,
         ring: "owner_private",
         options: [
-          { id: "agent_workflow", label: "🤖 批准 Agent 继续修改" },
-          { id: "human_only", label: "👀 我自己处理" },
-          { id: "cancel_task", label: "关闭忽略" },
+          { id: "agent_workflow", label: "✅ 批准 Agent 执行" },
+          { id: "human_only", label: "❌ 暂不让 Agent 做" },
         ],
       });
       deps.tasks.update(existing.id, {
@@ -856,15 +856,14 @@ export async function triageWorkItem(
 
     const inb = deps.inbox.create({
       kind: "ask_decision",
-      title: `请审批是否由 Agent 开发提 MR：${task.title}`,
+      title: `请审批 Agent 执行：${task.title}`,
       summary: input.findingsSummary,
       parentTaskId: task.id,
       chatId: input.chatId,
       ring: "owner_private",
       options: [
-        { id: "agent_workflow", label: "🤖 批准 Agent 开发提 MR" },
-        { id: "human_only", label: "👀 我自己处理" },
-        { id: "cancel_task", label: "关闭忽略" },
+        { id: "agent_workflow", label: "✅ 批准 Agent 执行" },
+        { id: "human_only", label: "❌ 暂不让 Agent 做" },
       ],
     });
     deps.tasks.update(task.id, {
@@ -878,6 +877,8 @@ export async function triageWorkItem(
   }
 
   if (input.exit === "create_and_handoff") {
+    // Recording a human-owned business todo / ops feedback / explicit request goes straight into the todo list
+    // without spamming an approval card (approval cards are ONLY for authorizing Agent actions).
     if (reusable) {
       const existing = reusable.task;
       const pendingForTask = deps.inbox
@@ -890,7 +891,7 @@ export async function triageWorkItem(
       if (existingCard) {
         const mergedSummary = existingCard.summary.includes(input.findingsSummary.slice(0, 60))
           ? existingCard.summary
-          : `${existingCard.summary}\n\n补充交接说明：${input.findingsSummary}`.slice(0, 1400);
+          : `${existingCard.summary}\n\n补充说明：${input.findingsSummary}`.slice(0, 1400);
         deps.inbox.updatePending(existingCard.id, { summary: mergedSummary });
         const updated = deps.tasks.update(existing.id, {
           artifactsMerge: {
@@ -901,26 +902,14 @@ export async function triageWorkItem(
           logEntry: {
             event: "handoff_deduplicated",
             strategy: existing.strategy,
-            detail: `Reused existing ${existingCard.kind}=${existingCard.id} (${reusable.matchedBy}); suppressed duplicate handoff card`,
+            detail: `Reused existing ${existingCard.kind}=${existingCard.id} (${reusable.matchedBy})`,
           },
         });
         return { task: updated ?? existing, inboxId: existingCard.id };
       }
 
-      const inb = deps.inbox.create({
-        kind: "task_handoff",
-        title: `需你直接介入：${input.title}`,
-        summary: input.findingsSummary,
-        parentTaskId: existing.id,
-        chatId: input.chatId ?? existing.chatId,
-        ring: "owner_private",
-        options: [
-          { id: "takeover", label: "👀 我来接手" },
-          { id: "dismiss", label: "关闭忽略" },
-        ],
-      });
       const updated = deps.tasks.update(existing.id, {
-        status: "waiting_inbox",
+        status: "open",
         executor: "human",
         strategy: "human_only",
         ...(isNonMainThreadRef(input.threadRef) ? { threadRef: input.threadRef } : {}),
@@ -928,22 +917,20 @@ export async function triageWorkItem(
           ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
           ...(input.artifacts ?? {}),
           partialFindings: input.findingsSummary,
-          pendingInboxId: inb.id,
         },
         logEntry: {
-          event: "handoff",
+          event: "recorded_human_todo",
           strategy: "human_only",
-          detail: `Reused active task (${reusable.matchedBy}); handoff_inbox=${inb.id}`,
+          detail: `Reused active task (${reusable.matchedBy}) as human todo (no approval card needed)`,
         },
       });
-      if (deps.onInboxCreated) await deps.onInboxCreated([inb.id]);
-      return { task: updated ?? existing, inboxId: inb.id };
+      return { task: updated ?? existing };
     }
 
     const { task } = deps.tasks.upsert({
       title: input.title,
-      detail: input.detail,
-      category: input.category ?? "general",
+      detail: input.detail ?? input.findingsSummary,
+      category: input.category ?? "ops_feedback",
       priority: input.priority ?? "p1",
       executor: "human",
       strategy: "human_only",
@@ -958,21 +945,7 @@ export async function triageWorkItem(
       },
     });
     if (!task) return { task: null };
-
-    const inb = deps.inbox.create({
-      kind: "task_handoff",
-      title: `需你直接介入：${task.title}`,
-      summary: input.findingsSummary,
-      parentTaskId: task.id,
-      chatId: input.chatId,
-      ring: "owner_private",
-      options: [
-        { id: "takeover", label: "👀 我来接手" },
-        { id: "dismiss", label: "关闭忽略" },
-      ],
-    });
-    if (deps.onInboxCreated) await deps.onInboxCreated([inb.id]);
-    return { task, inboxId: inb.id };
+    return { task };
   }
 
   // create_and_run

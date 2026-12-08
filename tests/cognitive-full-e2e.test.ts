@@ -975,6 +975,12 @@ test("triageWorkItem deduplicates active tasks & pending Inbox cards by threadRe
     assert.equal(t2.task?.id, primaryId, "Must reuse same Task instead of creating a 2nd Task");
     assert.equal(app.tasks.listActiveInternal({ limit: 50 }).length, 1);
     assert.equal(pushedInboxIds.length, 1);
+    const askCard = app.inbox.listPendingInternal({ limit: 50 }).find((i) => i.id === t2.inboxId)!;
+    assert.deepEqual(
+      askCard.options.map((o) => o.id),
+      ["agent_workflow", "human_only"],
+      "Approval card must ONLY govern Agent execution and never include cancel_task"
+    );
 
     // 3. Repeated create_and_ask_approval while ask_decision is still pending -> updates in place, 0 extra pushes
     const t2b = await triageWorkItem(deps, {
@@ -1016,6 +1022,21 @@ test("triageWorkItem deduplicates active tasks & pending Inbox cards by threadRe
     assert.equal(t3.inboxId, mergeCard.id, "Must reuse existing merge_ready card instead of creating handoff card");
     assert.equal(app.tasks.listActiveInternal({ limit: 50 }).length, 1);
     assert.equal(pushedInboxIds.length, 1, "Must NOT push a duplicate handoff card when merge_ready is pending");
+
+    // 5. Brand-new ops feedback / explicit request recorded via create_and_handoff -> silently creates todo, 0 approval cards!
+    const tOps = await triageWorkItem(deps, {
+      exit: "create_and_handoff",
+      title: "处理运营反馈的 cb-el 知识调整",
+      findingsSummary: "无需改代码，直接调整知识库分层归属",
+      chatId: "oc_rd",
+      threadRef: "oc_rd:t_ops_99",
+      sourceRef: "msg:oc_rd:ops_99",
+      ring: "chat_local:oc_rd",
+    });
+    assert.ok(tOps.task, "Ops feedback must be recorded directly as a todo");
+    assert.equal(tOps.inboxId, undefined, "Recording a human todo must NOT push an approval card");
+    assert.equal(pushedInboxIds.length, 1, "No approval card pushed for human todo recording");
+    assert.equal(app.tasks.listActiveInternal({ limit: 50 }).length, 2);
   } finally {
     await app.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
