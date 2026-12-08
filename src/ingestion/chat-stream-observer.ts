@@ -12,12 +12,15 @@ import {
   type TaskStore,
   type VisibilityRing,
 } from "agent-framework-acp/presets/cognitive-memory";
+import type { TodoCuratorWorker } from "../consumption/todo-curator.js";
 
 export interface ChatStreamObserverOptions {
   policy: PolicyEngine;
   tasks: TaskStore;
   taskRunner: TaskRunner;
   ingestion: IngestionPipeline;
+  /** Dedicated Brain-Mode Todo Curator Worker (`todo-worker`) for unhandled internal DMs & manual replies. */
+  todoCurator?: TodoCuratorWorker;
   /** Optional channel gateway used to fetch preceding messages / quoted parents for pronoun disambiguation. */
   gateway?: Pick<ChannelGatewayPort, "queryContext">;
   /** Max preceding messages fetched from chat history when flushing a batch (default 12; 0 disables lookback). */
@@ -480,6 +483,28 @@ export class ChatStreamIngestionObserver {
       }
     } catch (err) {
       console.error(`[chat-stream-observer] flush failed for ${bucketKey}:`, err);
+    }
+
+    // Route unhandled internal DM / manual reply bursts to dedicated `todo-worker` (with real doc-reading & active-todo dedup)
+    if (this.opts.todoCurator) {
+      const docUrls = Array.from(
+        new Set(
+          bucket.messages
+            .flatMap((m) => m.text.match(URL_RE) ?? [])
+            .map((u) => u.replace(/[),.;!?]+$/, ""))
+        )
+      );
+      this.opts.todoCurator.enqueue({
+        origin: "passive_chat",
+        chatId: bucket.chatId,
+        anchor: bucket.anchor,
+        threadRef: bucket.threadRef,
+        sourceRef: `msg:${bucket.chatId}:${lastId}`,
+        ring: bucket.ring,
+        summary: combined,
+        docUrls: docUrls.length > 0 ? docUrls : undefined,
+        senderName: bucket.messages[bucket.messages.length - 1]?.sender,
+      });
     }
   }
 }

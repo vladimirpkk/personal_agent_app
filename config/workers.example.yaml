@@ -1,28 +1,43 @@
-# ACP Worker Definitions
+# 4-Worker Brain Mode ACP Worker Configuration Template
 # Copy to config/workers.yaml and point env vars to your local ACP worker homes/binaries.
 
 workers:
-  - id: agy
-    command: agy
+  - id: brain
+    description: "Unified Brain (AGY): interactive reasoning, multimodal/doc reading, replies, approvals & worker dispatch"
+    command: "agy"
     args: ["acp", "--stdio"]
+    cwd: "."
     mcpTransport: stdio-shim
     env:
-      HOME: "${AGY_HOME}"
+      HOME: "./data/workers/brain-home"
 
-  - id: codex
-    command: "${CODEX_ACP_BIN}"
-    args: []
+  - id: coding-worker
+    description: "Dedicated Coding Worker (Codex): git worktree implementation, unit tests, CR rework"
+    command: "npx"
+    args: ["-y", "@zed-industries/codex-acp"]
+    cwd: "."
     mcpTransport: stdio-shim
     env:
-      CODEX_HOME: "${CODEX_HOME_CLEAN}"
+      HOME: "./data/workers/codex-home"
+      CODEX_HOME: "./data/workers/codex-home"
       NO_BROWSER: "1"
 
-  - id: codex-extractor
-    description: "Dedicated stateless Codex ACP worker for background cognitive signal extraction"
-    command: "${CODEX_ACP_BIN}"
-    args: []
-    cwd: "${EXTRACTOR_EMPTY_CWD}"
+  - id: todo-worker
+    description: "Dedicated Todo Curator (AGY): deduplicated business todo curation (no approval cards, no chat sending)"
+    command: "agy"
+    args: ["acp", "--stdio"]
+    cwd: "./data/workers/todo-empty-cwd"
     mcpTransport: stdio-shim
     env:
-      CODEX_HOME: "${CODEX_HOME_CLEAN}"
+      HOME: "./data/workers/todo-home"
+
+  - id: memory-worker
+    description: "Dedicated Stateless Memory & Wiki Extractor (Codex, empty cwd, auto_deny tools)"
+    command: "npx"
+    args: ["-y", "@zed-industries/codex-acp"]
+    cwd: "./data/workers/extractor-empty-cwd"
+    mcpTransport: stdio-shim
+    env:
+      HOME: "./data/workers/extractor-home"
+      CODEX_HOME: "./data/workers/extractor-home"
       NO_BROWSER: "1"

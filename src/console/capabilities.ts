@@ -124,6 +124,12 @@ const BUILTIN_MCP_CATALOG: Array<{
     scopeLabel: "需规则配置 delegateTargets",
     description: "按白名单将子任务委派给指定专家 Worker（含防递归与预算控制）",
   },
+  {
+    name: "handoff_to_todo_worker",
+    scope: "all_authorized",
+    scopeLabel: "内部/主人交互会话",
+    description: "将已读懂的工单/业务反馈/需求异步转交专职 todo-worker 做去重记账（不阻塞回复、不弹审批卡）",
+  },
 ];
 
 /**

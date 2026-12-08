@@ -581,7 +581,7 @@ function normalizeMrUrl(url: string): string {
   return url.trim().replace(/[),.;!?]+$/, "").replace(/\/+$/, "").toLowerCase();
 }
 
-function extractMrSignals(texts: Array<string | undefined>): {
+export function extractMrSignals(texts: Array<string | undefined>): {
   urls: Set<string>;
   numbers: Set<string>;
 } {
@@ -613,7 +613,7 @@ function isNonMainThreadRef(threadRef?: string): threadRef is string {
  * Finds an existing active Task that represents the same ongoing thread or MR/PR,
  * preventing duplicate tasks & duplicate Inbox cards across CR follow-ups and handoffs.
  */
-function findReusableActiveTask(
+export function findReusableActiveTask(
   tasks: TaskStore,
   input: {
     threadRef?: string;

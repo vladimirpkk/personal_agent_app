@@ -1107,6 +1107,241 @@ test("triageWorkItem deduplicates active tasks & pending Inbox cards by threadRe
   }
 });
 
+test("Brain Mode 4-Worker E2E: brain hands off to todo-worker asynchronously, todo-worker reads docs & deduplicates with strict permissions, memory-worker stays memory-only", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-brain-mode-"));
+  let appRef!: PersonalAgentApp;
+  const todoPermChecks: Record<string, string> = {};
+  const workerTurns: Array<{ agent: string; lane?: string }> = [];
+
+  const acp: AcpBackend = {
+    async ensureSession(args) {
+      return {
+        workerId: args.session.agent,
+        sessionKey: args.session.sessionKey,
+        sessionUuid: args.sessionUuid,
+        acpSessionId: `acp_${args.session.agent}_${args.sessionUuid.slice(0, 6)}`,
+        resumed: false,
+        rebuilt: false,
+      };
+    },
+    async runTurn(input) {
+      workerTurns.push({ agent: input.session.agent, lane: input.session.lane });
+      const runtime = appRef.runtime;
+      const sid = input.handle.sessionUuid;
+
+      if (input.session.agent === "brain") {
+        // Brain receives colleague feedback, hands off to todo-worker asynchronously, and replies
+        const handoff = await runtime.mcpHub.invokeTool(sid, "handoff_to_todo_worker", {
+          title_hint: "核实纯决策检索灰度放量进度",
+          summary: "同事询问纯决策知识检索灰度放量进度，已读文档并同步现状，需持续跟进全量。",
+          category: "ops_feedback",
+          priority: "p1",
+          doc_urls: ["https://example.com/docx/rollout123"],
+        });
+        assert.equal(handoff.isError, undefined, "handoff_to_todo_worker must succeed");
+        const handoffJson = JSON.parse(handoff.content.map((c) => c.text ?? "").join(""));
+        assert.equal(handoffJson.queued, true);
+        assert.equal(handoffJson.worker, "todo-worker");
+        await runtime.mcpHub.invokeTool(sid, "send_message", { text: "已核实进度回你" });
+        return { stopReason: "end_turn", assistantText: "done", cancelled: false };
+      }
+
+      if (input.session.agent === "todo-worker") {
+        // Verify strict permission allowlist on todo-worker!
+        if (input.permissionEvaluator) {
+          const baseCtx = {
+            workerId: "todo-worker",
+            acpSessionId: input.handle.acpSessionId,
+            sessionKey: input.session.sessionKey,
+            traceId: input.traceId,
+            session: input.session,
+            options: [],
+          };
+          todoPermChecks.list = input.permissionEvaluator({
+            ...baseCtx,
+            toolTitle: "Run mcp_acp_session_hub_1234_todo_list_active",
+          });
+          todoPermChecks.upsert = input.permissionEvaluator({
+            ...baseCtx,
+            toolTitle: "Run mcp_acp_session_hub_1234_todo_upsert",
+          });
+          todoPermChecks.fetchDoc = input.permissionEvaluator({
+            ...baseCtx,
+            toolTitle: "Run mcp_acp_session_hub_1234_todo_fetch_feishu_doc",
+          });
+          todoPermChecks.shell = input.permissionEvaluator({
+            ...baseCtx,
+            toolTitle: "run_command rm -rf /tmp/foo",
+          });
+          todoPermChecks.send = input.permissionEvaluator({
+            ...baseCtx,
+            toolTitle: "Run mcp_acp_session_hub_1234_send_message",
+          });
+        }
+
+        const activeRes = await runtime.mcpHub.invokeTool(sid, "todo_list_active", {});
+        assert.equal(activeRes.isError, undefined);
+        const activeList = JSON.parse(activeRes.content.map((c) => c.text ?? "").join("")).tasks as Array<{
+          id: string;
+          title: string;
+        }>;
+        const promptText = typeof input.prompt === "string" ? input.prompt : "";
+
+        if (promptText.includes("passive_chat") && promptText.includes("https://example.com/docx/rollout123")) {
+          // Passive unhandled DM with bare URL -> fetch actual doc title first!
+          const docRes = await runtime.mcpHub.invokeTool(sid, "todo_fetch_feishu_doc", {
+            url: "https://example.com/docx/rollout123",
+          });
+          assert.equal(docRes.isError, undefined);
+          const docData = JSON.parse(docRes.content.map((c) => c.text ?? "").join(""));
+          assert.equal(docData.title, "纯决策知识检索灰度放量计划");
+
+          // Deduplicate against existing active todo instead of creating a 2nd todo!
+          const existing = activeList.find((t) => t.title.includes("灰度放量"));
+          assert.ok(existing, "todo-worker must see existing active todo from brain handoff");
+          await runtime.mcpHub.invokeTool(sid, "todo_upsert", {
+            task_id: existing.id,
+            progress_note: "未接管私聊追加询问灰度文档进度，已合并到原待办",
+          });
+          return { stopReason: "end_turn", assistantText: "updated existing todo", cancelled: false };
+        }
+
+        await runtime.mcpHub.invokeTool(sid, "todo_upsert", {
+          title: "核实纯决策检索灰度放量进度",
+          detail: "来自 brain 转交：跟进纯决策知识检索灰度放量至全量",
+          category: "ops_feedback",
+          priority: "p1",
+        });
+        return { stopReason: "end_turn", assistantText: "created todo", cancelled: false };
+      }
+
+      if (input.session.agent === "memory-worker") {
+        // Even if memory-worker emits a task candidate, autoTasks: ignore ensures it NEVER writes tasks!
+        return {
+          stopReason: "end_turn",
+          assistantText: JSON.stringify({
+            memories: [{ kind: "fact", subject: "灰度放量", content: "Batch 1 为泰国华商实例" }],
+            tasks: [{ title: "不应由 memory-worker 创建的重复待办", detail: "ignored" }],
+          }),
+          cancelled: false,
+        };
+      }
+
+      return { stopReason: "end_turn", assistantText: "ok", cancelled: false };
+    },
+    async shutdown() {},
+  };
+
+  const mockDocFetcher = {
+    name: "mock-feishu-doc",
+    canHandle: (url: string) => url.includes("example.com/docx/"),
+    fetch: async (url: string) => ({
+      sourceType: "document" as const,
+      sourceId: "rollout123",
+      sourceRef: url,
+      title: "纯决策知识检索灰度放量计划",
+      text: "Batch 1 泰国华商已开启灰度，Batch 2 计划下周全量。",
+    }),
+  };
+
+  const app = new PersonalAgentApp({
+    dbPath: ":memory:",
+    acpBackend: acp,
+    gatewayMode: "local-dev",
+    interactiveWindowMs: 15,
+    policy: {
+      ownerIds: ["ou_owner"],
+      modeDefaults: {
+        interactive: {
+          agent: "brain",
+          profile: "collab_ro",
+          stealth: false,
+          requireReply: false,
+          ports: ["direct_reply"],
+          memoryScopes: ["shared"],
+        },
+      },
+      rules: [
+        {
+          name: "rd_group_brain",
+          who: ["*"],
+          where: ["oc_rd"],
+          trigger: "mention",
+          mode: "interactive",
+          agent: "brain",
+          profile: "collab_ro",
+          ports: ["direct_reply"],
+          delegateTargets: ["coding-worker"],
+        },
+      ],
+    },
+    cognitive: {
+      wikiDir: path.join(tmpDir, "wiki"),
+      extractorWorkerId: "memory-worker",
+      taskWorkerId: "coding-worker",
+      todoWorkerId: "todo-worker",
+      ingestionPolicy: { autoTasks: "ignore", autoFacts: "auto_commit" },
+      extraFetchers: [mockDocFetcher],
+      watchChatIds: ["oc_rd"],
+      watchInternalDms: true,
+      chatIngestDebounceMs: 20,
+    },
+  });
+  appRef = app;
+
+  try {
+    await app.start();
+    const gw = app.localDevGateway!;
+
+    // 1. Mention in group -> brain replies AND asynchronously hands off to todo-worker (0 approval cards!)
+    await gw.injectInbound({
+      chatId: "oc_rd",
+      chatType: "group",
+      anchor: "t_rollout",
+      senderId: "ou_colleague",
+      senderName: "同事甲",
+      atMe: true,
+      content: "帮我看下纯决策灰度放量进度",
+    });
+    await waitFor(() => workerTurns.some((t) => t.agent === "todo-worker"));
+    await app.todoCurator!.drain();
+
+    assert.equal(app.tasks.listActiveInternal({ limit: 50 }).length, 1);
+    assert.equal(app.inbox.listPendingInternal({ limit: 50 }).length, 0, "todo-worker must emit 0 approval cards");
+    assert.equal(todoPermChecks.list, "auto_allow");
+    assert.equal(todoPermChecks.upsert, "auto_allow");
+    assert.equal(todoPermChecks.fetchDoc, "auto_allow");
+    assert.equal(todoPermChecks.shell, "auto_deny");
+    assert.equal(todoPermChecks.send, "auto_deny");
+
+    // 2. Unhandled internal DM with bare doc URL -> memory-worker writes memory only (autoTasks=ignore),
+    //    todo-worker reads real doc title via todo_fetch_feishu_doc & merges into the SAME existing todo!
+    await gw.injectInbound({
+      chatId: "dm_unhandled_colleague",
+      chatType: "p2p",
+      senderId: "ou_other",
+      senderName: "同事乙",
+      atMe: false,
+      content: "https://example.com/docx/rollout123 这个放量到什么进度了？",
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    await app.chatStreamObserver.flushAll();
+    await app.todoCurator!.drain();
+
+    assert.equal(
+      app.tasks.listActiveInternal({ limit: 50 }).length,
+      1,
+      "Must still be 1 deduplicated todo (merged by todo-worker, and memory-worker did not create a duplicate)"
+    );
+    assert.equal(app.inbox.listPendingInternal({ limit: 50 }).length, 0);
+    assert.ok(workerTurns.some((t) => t.agent === "todo-worker" && t.lane === "todo"));
+    assert.ok(workerTurns.some((t) => t.agent === "memory-worker" && t.lane === "ingest"));
+  } finally {
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {

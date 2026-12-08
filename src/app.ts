@@ -62,6 +62,10 @@ import {
   type TriageDecisionInput,
 } from "./consumption/task-strategies.js";
 import { buildControlledTriageMcpTool } from "./consumption/triage-mcp-tool.js";
+import {
+  buildTodoHandoffMcpTool,
+  TodoCuratorWorker,
+} from "./consumption/todo-curator.js";
 import { HttpWsGatewayClient, type HttpWsGatewayClientOptions } from "./gateways/http-ws-gateway.js";
 import { LocalDevGateway } from "./gateways/local-dev-gateway.js";
 import { ChatStreamIngestionObserver } from "./ingestion/chat-stream-observer.js";
@@ -78,14 +82,18 @@ export interface CognitiveAppConfig {
   decisionModel?: string;
   /** Optional override DecisionEngine (e.g. deterministic engine in tests). */
   decisionEngine?: DecisionEngine;
-  /** Dedicated stateless ACP worker id for extraction (defaults to `"codex-extractor"` if configured in workers). */
+  /** Dedicated stateless ACP worker id for memory/wiki extraction (defaults to `"memory-worker"` or `"codex-extractor"`). */
   extractorWorkerId?: string;
   /** Human-readable Owner display name/aliases used to filter extracted tasks strictly to Owner-owned actions. */
   ownerDisplayName?: string;
-  /** Isolated empty working directory for extractor worker. */
+  /** Isolated empty working directory for memory extraction worker. */
   extractorCwd?: string;
-  /** Default worker id used by autonomous task strategies (`agent_prep` / `agent_workflow`). Defaults to `"codex"`. */
+  /** Default worker id used by autonomous coding/task strategies (`agent_prep` / `agent_workflow`). Defaults to `"coding-worker"` (or `"codex"`). */
   taskWorkerId?: string;
+  /** Dedicated Brain-Mode Todo Curator worker id (defaults to `"todo-worker"` when configured in workers). */
+  todoWorkerId?: string;
+  /** Isolated working directory for `todo-worker`. */
+  todoWorkerCwd?: string;
   /** Path to optional declarative `todo-policy.yaml` file (or pass `taskPolicy` directly). */
   todoPolicyFile?: string;
   taskPolicy?: TaskPolicyConfig;
@@ -183,6 +191,7 @@ export class PersonalAgentApp {
   readonly contextCompiler: CognitiveContextCompiler;
   readonly ingestion: IngestionPipeline;
   readonly feedbackIngestor: FeedbackIngestor;
+  readonly todoCurator?: TodoCuratorWorker;
   readonly chatStreamObserver: ChatStreamIngestionObserver;
   readonly cognitiveScheduler: CognitiveScheduler;
   readonly capabilities: CapabilitiesInventory;
@@ -241,7 +250,15 @@ export class PersonalAgentApp {
       acp,
       store: this.store,
       observability: this.observability,
-      lanes: { interactive: 4, observe: 2, schedule: 2, ingest: 1, autonomous: 1, delegate: 2 },
+      lanes: {
+        interactive: 4,
+        observe: 2,
+        schedule: 2,
+        ingest: 1,
+        autonomous: 1,
+        delegate: 2,
+        todo: 2,
+      },
       contextProviders: consumptionEnabled
         ? [
             this.contextCompiler.asContextProvider((req) => {
@@ -277,10 +294,11 @@ export class PersonalAgentApp {
       decisionEngine: this.decisionEngine,
     });
 
-    const extractorWorkerId = cogCfg.extractorWorkerId ?? "codex-extractor";
-    const hasExtractorWorker =
-      Boolean(opts.acpBackend) ||
-      this.resolvedWorkers.some((w) => w.id === extractorWorkerId);
+    const hasWorker = (id: string) => this.resolvedWorkers.some((w) => w.id === id);
+    const extractorWorkerId =
+      cogCfg.extractorWorkerId ??
+      (hasWorker("memory-worker") ? "memory-worker" : "codex-extractor");
+    const hasExtractorWorker = Boolean(opts.acpBackend) || hasWorker(extractorWorkerId);
     const extractor = hasExtractorWorker
       ? new LlmSignalExtractor(
           new AcpTextCompleter({
@@ -307,6 +325,23 @@ export class PersonalAgentApp {
         allowedRoots: cogCfg.wikiDir ? [path.dirname(cogCfg.wikiDir), cogCfg.wikiDir] : undefined,
       }),
     ];
+
+    const resolvedTodoWorkerId =
+      cogCfg.todoWorkerId ?? (hasWorker("todo-worker") ? "todo-worker" : undefined);
+    const hasTodoWorker =
+      Boolean(resolvedTodoWorkerId) &&
+      (Boolean(opts.acpBackend) || hasWorker(resolvedTodoWorkerId!));
+    if (hasTodoWorker && resolvedTodoWorkerId) {
+      this.todoCurator = new TodoCuratorWorker({
+        runtime: this.runtime,
+        tasks: this.tasks,
+        workerId: resolvedTodoWorkerId,
+        lane: "todo",
+        cwd: cogCfg.todoWorkerCwd,
+        ownerDisplayName: cogCfg.ownerDisplayName,
+        fetchers,
+      });
+    }
 
     const resolvedIngestionPolicy: Partial<IngestionPolicyConfig> | undefined =
       cogCfg.ingestionPolicyFile && fs.existsSync(cogCfg.ingestionPolicyFile)
@@ -369,10 +404,16 @@ export class PersonalAgentApp {
       .map((s) => String(s ?? "").trim())
       .filter(Boolean);
 
-    // Register pluggable Consumption B Task Execution Strategies (generic prep + autonomous workflow)
+    // Register pluggable Consumption B Task Execution Strategies (generic prep + autonomous coding workflow)
     const taskWorkerId =
       cogCfg.taskWorkerId ??
-      (this.resolvedWorkers.some((w) => w.id === "agy") ? "agy" : "codex");
+      (hasWorker("coding-worker")
+        ? "coding-worker"
+        : hasWorker("codex")
+          ? "codex"
+          : hasWorker("brain")
+            ? "brain"
+            : "agy");
     this.taskRunner.registerStrategy(
       createAgentPrepStrategy({
         runtime: this.runtime,
@@ -463,6 +504,7 @@ export class PersonalAgentApp {
       tasks: this.tasks,
       taskRunner: this.taskRunner,
       ingestion: this.ingestion,
+      todoCurator: this.todoCurator,
       gateway: this.gateway,
       watchChatIds: resolvedWatchChatIds,
       watchInternalDms: cogCfg.watchInternalDms,
@@ -501,24 +543,29 @@ export class PersonalAgentApp {
         permissionMode === "no_permission" ? () => () => "auto_allow" : undefined,
       allowPeerDirectoryAndForward: true,
       allowedCrossChatTargetIds,
-      delegateTargetSpecs: {
-        codex: {
-          name: "codex",
-          agent: "codex",
+      delegateTargetSpecs: (() => {
+        const codingAgentId = hasWorker("coding-worker") ? "coding-worker" : "codex";
+        const codingPrompt = {
+          mode: "append" as const,
+          text: [
+            "You are `coding-worker`, the dedicated software engineering implementation worker invoked by `brain`.",
+            "Follow `brain`'s design plan precisely: work in an isolated git worktree + feature/fix branch based on the remote default branch, never push directly to default branches, never merge or auto-merge, never commit untracked build artifacts/binaries, and never echo secrets/tokens.",
+            "Run relevant unit tests and verification checks for your changes, then return a concise structured report covering: worktree path, branch, modified files, exact test results, commit SHA / MR URL (if requested), and any open risks.",
+          ].join("\n"),
+        };
+        const codingSpec = {
+          agent: codingAgentId,
           lane: "delegate",
           reuseTargetSession: true,
           description:
-            "Dedicated engineering coding worker (Codex) for implementing code changes, writing/running unit tests, managing isolated git worktrees/branches, and fixing CR feedback.",
-          systemPrompt: {
-            mode: "append",
-            text: [
-              "You are a dedicated software engineering implementation worker invoked by the coordinator agent.",
-              "Follow the coordinator's design plan precisely: work in an isolated git worktree + feature/fix branch based on the remote default branch, never push directly to default branches, never merge or auto-merge, never commit untracked build artifacts/binaries, and never echo secrets/tokens.",
-              "Run relevant unit tests and verification checks for your changes, then return a concise structured report covering: worktree path, branch, modified files, exact test results, commit SHA / MR URL (if requested), and any open risks.",
-            ].join("\n"),
-          },
-        },
-      },
+            "Dedicated engineering coding worker (`coding-worker`) for implementing code changes, writing/running unit tests, managing isolated git worktrees/branches, and fixing CR feedback.",
+          systemPrompt: codingPrompt,
+        };
+        return {
+          "coding-worker": { name: "coding-worker", ...codingSpec },
+          codex: { name: "codex", ...codingSpec },
+        };
+      })(),
       topicPresenceThreadsOnly: true,
       escalationBroker: this.escalationBroker,
       interceptors: [
@@ -554,7 +601,7 @@ export class PersonalAgentApp {
             const ring = turnCtx.principal.isSelfChat
               ? "owner_private"
               : (`chat_local:${turnCtx.chatId}` as const);
-            return [
+            const extraInteractiveTools = [
               ...readOnlyTools,
               buildControlledTriageMcpTool({
                 tasks: this.tasks,
@@ -567,6 +614,19 @@ export class PersonalAgentApp {
                 onInboxCreated: (ids) => this.notifyNewInboxItems(ids),
               }),
             ];
+            if (this.todoCurator) {
+              extraInteractiveTools.push(
+                buildTodoHandoffMcpTool({
+                  todoCurator: this.todoCurator,
+                  chatId: turnCtx.chatId,
+                  anchor: turnCtx.anchor,
+                  ring,
+                  defaultSourceRef: `msg:${turnCtx.chatId}:${turnCtx.anchor}`,
+                  senderName: turnCtx.principal.actorName ?? turnCtx.principal.actorId,
+                })
+              );
+            }
+            return extraInteractiveTools;
           }
         : undefined,
       onDraftSent: async ({ draft, originalText, finalText, edited }) => {
