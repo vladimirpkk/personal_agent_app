@@ -116,6 +116,7 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
     name: "agent_workflow",
     defaultExecutor: "agent",
     async execute(task) {
+      const runNonce = randomUUID().slice(0, 8);
       const sessionKey = `task_exec:${task.id}`;
       const originChatId =
         typeof task.artifacts.originChatId === "string" && task.artifacts.originChatId
@@ -236,7 +237,7 @@ export function createAgentWorkflowStrategy(opts: AgentStrategyOptions): TaskExe
               format: resolveOutboundFormat(text),
               text,
               mentions: mentions.length > 0 ? mentions : undefined,
-              idempotencyKey: `task:${task.id}:send:${sendAttemptCount}`,
+              idempotencyKey: `task:${task.id}:${runNonce}:send:${sendAttemptCount}`,
               markAgentSent: true,
             });
             if (res.delivered) {

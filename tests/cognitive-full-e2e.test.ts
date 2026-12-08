@@ -821,8 +821,12 @@ test("agent_workflow stays silent on normal delivered completion and alerts only
       return {};
     },
   };
+  const sentIdempotencyKeys: string[] = [];
   const gateway = {
-    sendMessage: async () => ({ delivered: true, msgId: "m_cr_1" }),
+    sendMessage: async (msg: { idempotencyKey?: string }) => {
+      if (msg.idempotencyKey) sentIdempotencyKeys.push(msg.idempotencyKey);
+      return { delivered: true, msgId: `m_cr_${sentIdempotencyKeys.length}` };
+    },
   } as never;
   const dummyCtx = {} as never;
 
@@ -854,6 +858,15 @@ test("agent_workflow stays silent on normal delivered completion and alerts only
   const r1 = await stratSilent.execute(makeTask("t_ok"), dummyCtx);
   assert.equal(r1.kind, "waiting_external");
   assert.equal(notifications.length, 0, "Normal delivered completion must NOT emit whisper card");
+  // Re-running agent_workflow on the SAME task.id (e.g. CR round 2) MUST produce a distinct idempotencyKey
+  const r1b = await stratSilent.execute(makeTask("t_ok"), dummyCtx);
+  assert.equal(r1b.kind, "waiting_external");
+  assert.equal(sentIdempotencyKeys.length, 2);
+  assert.notEqual(
+    sentIdempotencyKeys[0],
+    sentIdempotencyKeys[1],
+    "Repeated executions on the same task.id must not collide on gateway idempotencyKey"
+  );
 
   // Case 2: Mid-text CANNOT_DO without MR -> handoff to human_only
   const stratCannotDoNoMr = createAgentWorkflowStrategy({
