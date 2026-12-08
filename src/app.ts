@@ -241,7 +241,7 @@ export class PersonalAgentApp {
       acp,
       store: this.store,
       observability: this.observability,
-      lanes: { interactive: 4, observe: 2, schedule: 2, ingest: 1, autonomous: 1 },
+      lanes: { interactive: 4, observe: 2, schedule: 2, ingest: 1, autonomous: 1, delegate: 2 },
       contextProviders: consumptionEnabled
         ? [
             this.contextCompiler.asContextProvider((req) => {
@@ -501,6 +501,24 @@ export class PersonalAgentApp {
         permissionMode === "no_permission" ? () => () => "auto_allow" : undefined,
       allowPeerDirectoryAndForward: true,
       allowedCrossChatTargetIds,
+      delegateTargetSpecs: {
+        codex: {
+          name: "codex",
+          agent: "codex",
+          lane: "delegate",
+          reuseTargetSession: true,
+          description:
+            "Dedicated engineering coding worker (Codex) for implementing code changes, writing/running unit tests, managing isolated git worktrees/branches, and fixing CR feedback.",
+          systemPrompt: {
+            mode: "append",
+            text: [
+              "You are a dedicated software engineering implementation worker invoked by the coordinator agent.",
+              "Follow the coordinator's design plan precisely: work in an isolated git worktree + feature/fix branch based on the remote default branch, never push directly to default branches, never merge or auto-merge, never commit untracked build artifacts/binaries, and never echo secrets/tokens.",
+              "Run relevant unit tests and verification checks for your changes, then return a concise structured report covering: worktree path, branch, modified files, exact test results, commit SHA / MR URL (if requested), and any open risks.",
+            ].join("\n"),
+          },
+        },
+      },
       topicPresenceThreadsOnly: true,
       escalationBroker: this.escalationBroker,
       interceptors: [
