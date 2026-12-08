@@ -241,6 +241,30 @@ export class ChatStreamIngestionObserver {
     const beforePending = new Set(
       bound.map((t) => String(t.artifacts.pendingInboxId ?? "")).filter(Boolean)
     );
+
+    // Safety net: if historical duplicate active tasks share the exact same threadRef + mrUrl,
+    // close duplicates before `cr_approved` fires so Owner never receives 2 merge_ready cards for 1 MR.
+    if (kind === "cr_approved" && bound.length > 1) {
+      const seenKeys = new Map<string, string>();
+      for (const t of bound) {
+        const rawMr = typeof t.artifacts.mrUrl === "string" ? t.artifacts.mrUrl.trim() : "";
+        const dedupeKey = rawMr ? rawMr.replace(/\/+$/, "").toLowerCase() : `__thread__:${threadRef}`;
+        const primaryId = seenKeys.get(dedupeKey);
+        if (!primaryId) {
+          seenKeys.set(dedupeKey, t.id);
+        } else {
+          this.opts.tasks.update(t.id, {
+            status: "done",
+            logEntry: {
+              event: "deduplicated_on_cr_approved",
+              strategy: t.strategy,
+              detail: `Collapsed duplicate task into primary task ${primaryId} for ${dedupeKey}`,
+            },
+          });
+        }
+      }
+    }
+
     const woken = await this.opts.taskRunner.dispatchEvent({
       eventId: `msg:${event.message.msgId}`,
       source: "thread_reply",

@@ -572,6 +572,103 @@ export type TriageDecisionInput =
       reason: string;
     };
 
+const MR_URL_EXTRACT_RE =
+  /https?:\/\/[^\s<>()（）\[\]【】，。,;；"'`]+(?:merge_requests|pull|mr)\/\d+/gi;
+const MR_NUM_TOKEN_RE = /(?:^|[\s（(【\[`"'：:，,])!(\d{2,6})(?=$|[\s）)】\]`"'：:，,。.\/])/g;
+
+function normalizeMrUrl(url: string): string {
+  return url.trim().replace(/[),.;!?]+$/, "").replace(/\/+$/, "").toLowerCase();
+}
+
+function extractMrSignals(texts: Array<string | undefined>): {
+  urls: Set<string>;
+  numbers: Set<string>;
+} {
+  const urls = new Set<string>();
+  const numbers = new Set<string>();
+  for (const raw of texts) {
+    if (!raw) continue;
+    for (const m of raw.matchAll(MR_URL_EXTRACT_RE)) {
+      const norm = normalizeMrUrl(m[0]);
+      urls.add(norm);
+      const numMatch = norm.match(/\/(\d+)$/);
+      if (numMatch?.[1]) numbers.add(numMatch[1]);
+    }
+    for (const m of raw.matchAll(MR_NUM_TOKEN_RE)) {
+      if (m[1]) numbers.add(m[1]);
+    }
+  }
+  return { urls, numbers };
+}
+
+function isNonMainThreadRef(threadRef?: string): threadRef is string {
+  const trimmed = threadRef?.trim();
+  if (!trimmed) return false;
+  if (trimmed === "main" || trimmed.endsWith(":main")) return false;
+  return true;
+}
+
+/**
+ * Finds an existing active Task that represents the same ongoing thread or MR/PR,
+ * preventing duplicate tasks & duplicate Inbox cards across CR follow-ups and handoffs.
+ */
+function findReusableActiveTask(
+  tasks: TaskStore,
+  input: {
+    threadRef?: string;
+    mrUrl?: string;
+    title?: string;
+    detail?: string;
+    findingsSummary?: string;
+    artifacts?: Record<string, unknown>;
+  }
+): { task: TaskRecord; matchedBy: "thread_ref" | "mr_url" | "mr_number" } | undefined {
+  // 1. Exact non-main threadRef match (same group topic / CR thread)
+  if (isNonMainThreadRef(input.threadRef)) {
+    const byThread = tasks.findActiveByThreadRef(input.threadRef);
+    if (byThread.length > 0) {
+      // Prefer the earliest / primary task that already carries an mrUrl
+      const preferred =
+        byThread.find((t) => typeof t.artifacts.mrUrl === "string" && t.artifacts.mrUrl) ??
+        byThread[0]!;
+      return { task: preferred, matchedBy: "thread_ref" };
+    }
+  }
+
+  // 2. MR URL or `!NNNN` number match across active tasks
+  const inputMrUrl =
+    input.mrUrl ??
+    (typeof input.artifacts?.mrUrl === "string" ? input.artifacts.mrUrl : undefined);
+  const sig = extractMrSignals([
+    inputMrUrl,
+    input.title,
+    input.detail,
+    input.findingsSummary,
+  ]);
+  if (sig.urls.size === 0 && sig.numbers.size === 0) return undefined;
+
+  const active = tasks.listActiveInternal({ limit: 200 });
+  for (const cand of active) {
+    const candMrUrl =
+      typeof cand.artifacts.mrUrl === "string" ? cand.artifacts.mrUrl : undefined;
+    const candSig = extractMrSignals([
+      candMrUrl,
+      cand.title,
+      cand.detail,
+      typeof cand.artifacts.executionSummary === "string"
+        ? cand.artifacts.executionSummary
+        : undefined,
+    ]);
+    for (const u of sig.urls) {
+      if (candSig.urls.has(u)) return { task: cand, matchedBy: "mr_url" };
+    }
+    for (const n of sig.numbers) {
+      if (candSig.numbers.has(n)) return { task: cand, matchedBy: "mr_number" };
+    }
+  }
+  return undefined;
+}
+
 /**
  * Clean 3-exit work triage entry point unifying the 3 verified real-world scenarios:
  * 1. `create_and_run`: record Task -> route & execute via Strategy Pattern
@@ -592,13 +689,32 @@ export async function triageWorkItem(
     return { suppressed: true };
   }
 
+  const extractedInputMr = (() => {
+    const explicit =
+      ("mrUrl" in input ? input.mrUrl : undefined) ??
+      (typeof input.artifacts?.mrUrl === "string" ? input.artifacts.mrUrl : undefined);
+    if (explicit) return explicit;
+    const sig = extractMrSignals([
+      input.title,
+      input.detail,
+      "findingsSummary" in input ? input.findingsSummary : undefined,
+    ]);
+    return [...sig.urls][0];
+  })();
+
+  const reusable = findReusableActiveTask(deps.tasks, {
+    threadRef: input.threadRef,
+    mrUrl: extractedInputMr,
+    title: input.title,
+    detail: input.detail,
+    findingsSummary: "findingsSummary" in input ? input.findingsSummary : undefined,
+    artifacts: input.artifacts,
+  });
+
   if (input.exit === "record_in_progress") {
-    const nextStatus = input.status ?? (input.mrUrl ? "waiting_external" : "in_progress");
-    const existingBound = input.threadRef
-      ? deps.tasks.findActiveByThreadRef(input.threadRef)[0]
-      : undefined;
+    const nextStatus = input.status ?? (extractedInputMr ? "waiting_external" : "in_progress");
     const task =
-      existingBound ??
+      reusable?.task ??
       deps.tasks.upsert({
         title: input.title,
         detail: input.detail,
@@ -614,7 +730,7 @@ export async function triageWorkItem(
         artifacts: {
           ...(input.chatId ? { originChatId: input.chatId } : {}),
           ...(input.threadRef ? { originThreadRef: input.threadRef } : {}),
-          ...(input.mrUrl ? { mrUrl: input.mrUrl } : {}),
+          ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
           ...(input.artifacts ?? {}),
         },
       }).task;
@@ -623,16 +739,16 @@ export async function triageWorkItem(
       status: nextStatus,
       executor: "agent",
       strategy: "agent_workflow",
-      ...(input.threadRef ? { threadRef: input.threadRef } : {}),
+      ...(isNonMainThreadRef(input.threadRef) ? { threadRef: input.threadRef } : {}),
       artifactsMerge: {
-        ...(input.mrUrl ? { mrUrl: input.mrUrl } : {}),
+        ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
         ...(input.artifacts ?? {}),
       },
       logEntry: {
         event: nextStatus === "waiting_external" ? "waiting_external" : "in_progress",
         strategy: "agent_workflow",
-        detail: input.mrUrl
-          ? `Recorded in-progress task with MR ${input.mrUrl}`
+        detail: extractedInputMr
+          ? `Recorded in-progress task with MR ${extractedInputMr}`
           : `Recorded in-progress task from active chat turn`,
       },
     });
@@ -640,6 +756,83 @@ export async function triageWorkItem(
   }
 
   if (input.exit === "create_and_ask_approval") {
+    if (reusable) {
+      const existing = reusable.task;
+      const pendingForTask = deps.inbox
+        .listPendingInternal({ limit: 200 })
+        .filter((item) => item.parentTaskId === existing.id);
+
+      // If this task already has a pending merge_ready card, do NOT downgrade/spam with an approval card
+      const existingMerge = pendingForTask.find((i) => i.kind === "merge_ready");
+      if (existingMerge) {
+        const updated = deps.tasks.update(existing.id, {
+          artifactsMerge: {
+            ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
+            ...(input.artifacts ?? {}),
+            latestNotes: input.findingsSummary,
+          },
+          logEntry: {
+            event: "triage_deduplicated",
+            strategy: existing.strategy,
+            detail: `Reused existing merge_ready task (${reusable.matchedBy}); suppressed duplicate ask_decision`,
+          },
+        });
+        return { task: updated ?? existing, inboxId: existingMerge.id };
+      }
+
+      // If this task already has a pending ask_decision card, update it in place without pushing a 2nd card
+      const existingAsk = pendingForTask.find((i) => i.kind === "ask_decision");
+      if (existingAsk) {
+        deps.inbox.updatePending(existingAsk.id, { summary: input.findingsSummary });
+        const updated = deps.tasks.update(existing.id, {
+          artifactsMerge: {
+            ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
+            ...(input.artifacts ?? {}),
+            proposedPlan: input.findingsSummary,
+          },
+          logEntry: {
+            event: "triage_deduplicated",
+            strategy: existing.strategy,
+            detail: `Updated existing pending ask_decision=${existingAsk.id} in place (${reusable.matchedBy})`,
+          },
+        });
+        return { task: updated ?? existing, inboxId: existingAsk.id };
+      }
+
+      // Reuse the same task record (do NOT create a duplicate task for the same MR/thread)
+      const inb = deps.inbox.create({
+        kind: "ask_decision",
+        title: `请审批后续修改：${input.title}`,
+        summary: input.findingsSummary,
+        parentTaskId: existing.id,
+        chatId: input.chatId ?? existing.chatId,
+        ring: "owner_private",
+        options: [
+          { id: "agent_workflow", label: "🤖 批准 Agent 继续修改" },
+          { id: "human_only", label: "👀 我自己处理" },
+          { id: "cancel_task", label: "关闭忽略" },
+        ],
+      });
+      deps.tasks.update(existing.id, {
+        status: "waiting_inbox",
+        strategy: "ask_owner",
+        ...(isNonMainThreadRef(input.threadRef) ? { threadRef: input.threadRef } : {}),
+        artifactsMerge: {
+          ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
+          ...(input.artifacts ?? {}),
+          proposedPlan: input.findingsSummary,
+          pendingInboxId: inb.id,
+        },
+        logEntry: {
+          event: "waiting_inbox",
+          strategy: "ask_owner",
+          detail: `Reused active task (${reusable.matchedBy}); approval_inbox=${inb.id}`,
+        },
+      });
+      if (deps.onInboxCreated) await deps.onInboxCreated([inb.id]);
+      return { task: deps.tasks.getByIdInternal(existing.id) ?? existing, inboxId: inb.id };
+    }
+
     const { task } = deps.tasks.upsert({
       title: input.title,
       detail: input.detail ?? input.findingsSummary,
@@ -652,7 +845,11 @@ export async function triageWorkItem(
       threadRef: input.threadRef,
       sourceRef: input.sourceRef,
       ring: input.ring,
-      artifacts: { ...(input.artifacts ?? {}), proposedPlan: input.findingsSummary },
+      artifacts: {
+        ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
+        ...(input.artifacts ?? {}),
+        proposedPlan: input.findingsSummary,
+      },
     });
     if (!task) return { task: null };
 
@@ -680,6 +877,68 @@ export async function triageWorkItem(
   }
 
   if (input.exit === "create_and_handoff") {
+    if (reusable) {
+      const existing = reusable.task;
+      const pendingForTask = deps.inbox
+        .listPendingInternal({ limit: 200 })
+        .filter((item) => item.parentTaskId === existing.id);
+      const existingCard =
+        pendingForTask.find((i) => i.kind === "merge_ready") ??
+        pendingForTask.find((i) => i.kind === "task_handoff");
+
+      if (existingCard) {
+        const mergedSummary = existingCard.summary.includes(input.findingsSummary.slice(0, 60))
+          ? existingCard.summary
+          : `${existingCard.summary}\n\n补充交接说明：${input.findingsSummary}`.slice(0, 1400);
+        deps.inbox.updatePending(existingCard.id, { summary: mergedSummary });
+        const updated = deps.tasks.update(existing.id, {
+          artifactsMerge: {
+            ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
+            ...(input.artifacts ?? {}),
+            partialFindings: input.findingsSummary,
+          },
+          logEntry: {
+            event: "handoff_deduplicated",
+            strategy: existing.strategy,
+            detail: `Reused existing ${existingCard.kind}=${existingCard.id} (${reusable.matchedBy}); suppressed duplicate handoff card`,
+          },
+        });
+        return { task: updated ?? existing, inboxId: existingCard.id };
+      }
+
+      const inb = deps.inbox.create({
+        kind: "task_handoff",
+        title: `需你直接介入：${input.title}`,
+        summary: input.findingsSummary,
+        parentTaskId: existing.id,
+        chatId: input.chatId ?? existing.chatId,
+        ring: "owner_private",
+        options: [
+          { id: "takeover", label: "👀 我来接手" },
+          { id: "dismiss", label: "关闭忽略" },
+        ],
+      });
+      const updated = deps.tasks.update(existing.id, {
+        status: "waiting_inbox",
+        executor: "human",
+        strategy: "human_only",
+        ...(isNonMainThreadRef(input.threadRef) ? { threadRef: input.threadRef } : {}),
+        artifactsMerge: {
+          ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
+          ...(input.artifacts ?? {}),
+          partialFindings: input.findingsSummary,
+          pendingInboxId: inb.id,
+        },
+        logEntry: {
+          event: "handoff",
+          strategy: "human_only",
+          detail: `Reused active task (${reusable.matchedBy}); handoff_inbox=${inb.id}`,
+        },
+      });
+      if (deps.onInboxCreated) await deps.onInboxCreated([inb.id]);
+      return { task: updated ?? existing, inboxId: inb.id };
+    }
+
     const { task } = deps.tasks.upsert({
       title: input.title,
       detail: input.detail,
@@ -691,7 +950,11 @@ export async function triageWorkItem(
       threadRef: input.threadRef,
       sourceRef: input.sourceRef,
       ring: input.ring,
-      artifacts: { ...(input.artifacts ?? {}), partialFindings: input.findingsSummary },
+      artifacts: {
+        ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
+        ...(input.artifacts ?? {}),
+        partialFindings: input.findingsSummary,
+      },
     });
     if (!task) return { task: null };
 
@@ -712,6 +975,26 @@ export async function triageWorkItem(
   }
 
   // create_and_run
+  if (reusable) {
+    const updated = deps.tasks.update(reusable.task.id, {
+      ...(isNonMainThreadRef(input.threadRef) ? { threadRef: input.threadRef } : {}),
+      artifactsMerge: {
+        ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
+        ...(input.artifacts ?? {}),
+      },
+      logEntry: {
+        event: "create_and_run_deduplicated",
+        strategy: reusable.task.strategy,
+        detail: `Reused active task (${reusable.matchedBy}) instead of spawning duplicate`,
+      },
+    });
+    const pendingInboxId =
+      typeof reusable.task.artifacts.pendingInboxId === "string"
+        ? reusable.task.artifacts.pendingInboxId
+        : undefined;
+    return { task: updated ?? reusable.task, inboxId: pendingInboxId };
+  }
+
   const { task } = deps.tasks.upsert({
     title: input.title,
     detail: input.detail,
@@ -722,7 +1005,10 @@ export async function triageWorkItem(
     threadRef: input.threadRef,
     sourceRef: input.sourceRef,
     ring: input.ring,
-    artifacts: input.artifacts,
+    artifacts: {
+      ...(extractedInputMr ? { mrUrl: extractedInputMr } : {}),
+      ...(input.artifacts ?? {}),
+    },
   });
   if (!task) return { task: null };
 

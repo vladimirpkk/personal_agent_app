@@ -14,7 +14,7 @@ import type {
 import { buildAccessScope, parseTaskPolicyYaml } from "agent-framework-acp/presets/cognitive-memory";
 import { PolicyEngine, type ContextMessageItem, type InboundMessageEvent } from "agent-framework-acp/presets/chat-proxy";
 import { PersonalAgentApp } from "../src/app.js";
-import { createAgentWorkflowStrategy } from "../src/consumption/task-strategies.js";
+import { createAgentWorkflowStrategy, triageWorkItem } from "../src/consumption/task-strategies.js";
 import { ChatStreamIngestionObserver } from "../src/ingestion/chat-stream-observer.js";
 
 class FullE2EMockAcp implements AcpBackend {
@@ -905,6 +905,108 @@ test("agent_workflow stays silent on normal delivered completion and alerts only
   assert.equal(r4.kind, "waiting_external");
   assert.equal(notifications.length, 2);
   assert.match(notifications[1]!.title, /尚未同步群聊/);
+});
+
+test("triageWorkItem deduplicates active tasks & pending Inbox cards by threadRef and mrUrl across all exits", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-dedup-"));
+  const acp = new FullE2EMockAcp();
+  const app = new PersonalAgentApp({
+    dbPath: ":memory:",
+    acpBackend: acp,
+    gatewayMode: "local-dev",
+    policy: { ownerIds: ["ou_owner"], modeDefaults: {}, rules: [] },
+    cognitive: {
+      wikiDir: path.join(tmpDir, "wiki"),
+      extractorWorkerId: "codex-extractor",
+      taskWorkerId: "codex",
+      watchChatIds: ["oc_rd"],
+    },
+  });
+
+  try {
+    await app.start();
+    const pushedInboxIds: string[] = [];
+    const deps = {
+      tasks: app.tasks,
+      inbox: app.inbox,
+      taskRunner: app.taskRunner,
+      onInboxCreated: async (ids: string[]) => {
+        pushedInboxIds.push(...ids);
+      },
+    };
+
+    // 1. Original task created for MR !1058 on CR thread oc_rd:t_1058
+    const t1 = await triageWorkItem(deps, {
+      exit: "record_in_progress",
+      title: "修复首轮回复漏附链接的问题",
+      chatId: "oc_rd",
+      threadRef: "oc_rd:t_1058",
+      sourceRef: "msg:self:main",
+      ring: "chat_local:oc_rd",
+      mrUrl: "https://code.example.com/org/repo/merge_requests/1058",
+      status: "waiting_external",
+    });
+    assert.ok(t1.task);
+    const primaryId = t1.task!.id;
+
+    // 2. Follow-up CR suggestion calls create_and_ask_approval with DIFFERENT title & sourceRef on same thread/MR
+    const t2 = await triageWorkItem(deps, {
+      exit: "create_and_ask_approval",
+      title: "跟进 MR !1058 评审意见",
+      findingsSummary: "同步 14 份提示词并重跑回放",
+      chatId: "oc_rd",
+      threadRef: "oc_rd:t_1058",
+      sourceRef: "msg:oc_rd:cr_comment_1",
+      ring: "chat_local:oc_rd",
+    });
+    assert.equal(t2.task?.id, primaryId, "Must reuse same Task instead of creating a 2nd Task");
+    assert.equal(app.tasks.listActiveInternal({ limit: 50 }).length, 1);
+    assert.equal(pushedInboxIds.length, 1);
+
+    // 3. Repeated create_and_ask_approval while ask_decision is still pending -> updates in place, 0 extra pushes
+    const t2b = await triageWorkItem(deps, {
+      exit: "create_and_ask_approval",
+      title: "补充跟进 MR !1058 评审意见",
+      findingsSummary: "更新后的方案摘要",
+      chatId: "oc_rd",
+      threadRef: "oc_rd:t_1058",
+      sourceRef: "msg:oc_rd:cr_comment_2",
+      ring: "chat_local:oc_rd",
+    });
+    assert.equal(t2b.task?.id, primaryId);
+    assert.equal(t2b.inboxId, t2.inboxId);
+    assert.equal(pushedInboxIds.length, 1, "Must NOT push a 2nd ask_decision card");
+
+    // 4. Simulate merge_ready card pending on primaryId, then Agent calls create_and_handoff for !1058
+    app.inbox.dismiss(t2.inboxId!, "superseded");
+    const mergeCard = app.inbox.create({
+      kind: "merge_ready",
+      title: "CR 已通过，请你确认 Merge",
+      summary: "MR !1058 已通过",
+      parentTaskId: primaryId,
+      chatId: "oc_rd",
+      ring: "owner_private",
+      options: [{ id: "merged", label: "已完成 Merge" }],
+    });
+    app.tasks.update(primaryId, { status: "waiting_inbox", artifactsMerge: { pendingInboxId: mergeCard.id } });
+
+    const t3 = await triageWorkItem(deps, {
+      exit: "create_and_handoff",
+      title: "合入并发布 !1058",
+      findingsSummary: "上线后复测 C3",
+      chatId: "oc_rd",
+      threadRef: "oc_rd:t_1058",
+      sourceRef: "msg:oc_rd:cr_lgtm",
+      ring: "chat_local:oc_rd",
+    });
+    assert.equal(t3.task?.id, primaryId, "Handoff must reuse primary MR task");
+    assert.equal(t3.inboxId, mergeCard.id, "Must reuse existing merge_ready card instead of creating handoff card");
+    assert.equal(app.tasks.listActiveInternal({ limit: 50 }).length, 1);
+    assert.equal(pushedInboxIds.length, 1, "Must NOT push a duplicate handoff card when merge_ready is pending");
+  } finally {
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {
